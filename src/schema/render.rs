@@ -348,16 +348,18 @@ impl Renderer {
             self.column_settings(table, column);
             if column.inherited {
                 self.inherited_column(catalog, table, column);
-                // A `NOT NULL` that the parent does not have is a table constraint.
-                let from_parent = table.inherits.iter().find_map(|parent| {
-                    let parent = catalog.table(&parent.schema, &parent.name)?;
-                    let from_parent = parent.column(&column.name).filter(|c| c.not_null)?;
-                    parent.not_null_name(from_parent)
-                });
+                // A `NOT NULL` that no parent gives it is a table constraint.
                 let own = table.not_null_name(column);
+                let from_a_parent = table.inherits.iter().any(|parent| {
+                    catalog.table(&parent.schema, &parent.name).is_some_and(|parent| {
+                        parent
+                            .column(&column.name)
+                            .is_some_and(|c| c.not_null && parent.not_null_name(c) == own)
+                    })
+                });
                 if column.not_null
                     && !column.not_null_not_valid
-                    && (own != from_parent || column.not_null_declared)
+                    && (!from_a_parent || column.not_null_declared)
                 {
                     elements.push(TableElement::Constraint(TableConstraint {
                         name: column.not_null_name.as_deref().map(ident),
@@ -573,7 +575,8 @@ pub(super) fn column_def(table: &Table, column: &Column, inherited: Option<&Colu
     let not_null = column.not_null && !column.not_null_not_valid;
     // A parent's `NOT VALID` constraint is added after its partitions.
     let parent_not_null = inherited.is_some_and(|c| c.not_null && !c.not_null_not_valid);
-    if not_null && column.identity.is_none() && !parent_not_null {
+    // Identity implies NOT NULL, unless the constraint has a name of its own.
+    if not_null && (column.identity.is_none() || column.not_null_name.is_some()) && !parent_not_null {
         let mut not_null = column_constraint(ColumnConstraintKind::NotNull);
         not_null.name = column.not_null_name.as_deref().map(ident);
         constraints.push(not_null);
@@ -620,6 +623,9 @@ fn same_as_inline(parent: &Table, table: &Table) -> bool {
                     || from_parent.not_null_not_valid
                     || table.not_null_name(column) == parent.not_null_name(from_parent))
                 && column.generated == from_parent.generated
+                // A partition gets its parent's default, which ALTER would
+                // have to drop again.
+                && (column.default.is_some() || from_parent.default.is_none())
         })
 }
 

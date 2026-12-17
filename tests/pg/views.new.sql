@@ -1,0 +1,7 @@
+CREATE TABLE t (id int, a bigint, b text);
+CREATE VIEW v1 AS SELECT id, a FROM t;
+CREATE VIEW v2 AS SELECT id FROM v1;
+CREATE MATERIALIZED VIEW mv AS SELECT id, b FROM t WHERE id > 0;
+CREATE INDEX mv_id ON mv (id);
+CREATE VIEW other AS SELECT 1 AS one;
+COMMENT ON VIEW other IS 'one';

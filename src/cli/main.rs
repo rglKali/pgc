@@ -3,11 +3,9 @@
 
 mod config;
 mod input;
-mod migrations;
 mod query;
 mod report;
 mod schema;
-mod summary;
 mod tidy;
 
 use std::io::{self, Write};

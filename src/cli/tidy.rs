@@ -8,7 +8,7 @@ use pgc::lint;
 use crate::config::Config;
 use crate::input::{self, Source};
 use crate::report::Reporter;
-use crate::schema::plural;
+use crate::report::plural;
 
 /// The files to work on: the paths given, or the schema and query files.
 /// Migrations are left out: changing one changes its checksum.

@@ -224,3 +224,46 @@ fn attached_tables_get_the_parent_checks_first() {
          CREATE TABLE p1 PARTITION OF p FOR VALUES FROM (0) TO (10);",
     );
 }
+
+#[test]
+fn inherited_not_null_names_follow_postgres() {
+    // Names as PostgreSQL 18 gives them, checked against pg_constraint.
+    let sql = "CREATE TABLE g1 (a integer NOT NULL, b integer);
+        CREATE TABLE p2 (a integer);
+        CREATE TABLE p3 (a integer NOT NULL);
+        CREATE TABLE gx3 (a integer NOT NULL, b integer) INHERITS (g1);
+        CREATE TABLE c3 () INHERITS (p2, p3);
+        CREATE TABLE k1 () INHERITS (g1);
+        CREATE TABLE k2 (NOT NULL a) INHERITS (g1);
+        CREATE TABLE k5 (a int CONSTRAINT mine NOT NULL) INHERITS (g1);";
+    let model = catalog(sql);
+    let name = |table: &str| {
+        let table = model.table("public", table).unwrap();
+        table.not_null_name(table.column("a").unwrap()).unwrap()
+    };
+    assert_eq!(name("gx3"), "gx3_a_not_null", "declared by the child");
+    assert_eq!(name("c3"), "p3_a_not_null", "from the parent that has it");
+    assert_eq!(name("k1"), "g1_a_not_null", "only inherited");
+    assert_eq!(name("k2"), "k2_a_not_null", "NOT NULL a in the child");
+    assert_eq!(name("k5"), "mine");
+    migrate("", sql);
+}
+
+#[test]
+fn partitions_without_their_parents_default() {
+    migrate(
+        "",
+        "CREATE TABLE p (a int DEFAULT NULL, b int DEFAULT 1) PARTITION BY RANGE (b);
+         CREATE TABLE p1 (a int, b int);
+         ALTER TABLE ONLY p ATTACH PARTITION p1 FOR VALUES FROM (0) TO (10);",
+    );
+}
+
+#[test]
+fn identity_columns_keep_a_named_not_null() {
+    migrate(
+        "",
+        "CREATE TABLE t (a bigint CONSTRAINT other_a_not_null NOT NULL);
+         ALTER TABLE t ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY;",
+    );
+}

@@ -6,11 +6,13 @@ use std::path::{Path, PathBuf};
 use pgc::ast::{ObjectName, ObjectRef, Statement, StatementKind};
 use pgc::schema::{Catalog, Migration as Changes, NoteKind};
 
+mod migrations;
+mod summary;
+
 use crate::config::Config;
 use crate::input::{self, Source};
-use crate::migrations::{self, Migration};
-use crate::report::Reporter;
-use crate::summary;
+use crate::report::{Reporter, plural};
+use migrations::Migration;
 
 /// Builds a catalog from SQL files, reporting errors and warnings. Ignored
 /// statements are counted, or listed when `verbose`.
@@ -52,11 +54,6 @@ pub fn load(sources: &[Source], verbose: bool, quiet: bool, reporter: &mut Repor
     Some(catalog)
 }
 
-pub fn plural(count: usize) -> &'static str {
-    if count == 1 { "" } else { "s" }
-}
-
-/// The schema as the schema files describe it.
 /// The schema the schema files describe, for generating code: statements
 /// the model leaves out are not counted.
 pub fn schema_catalog(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<Catalog> {

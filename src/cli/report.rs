@@ -149,3 +149,8 @@ impl Reporter {
         eprintln!("{gutter} {bar} {indent}{carets}");
     }
 }
+
+/// "s" for a count other than one, for messages such as "2 files".
+pub fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}

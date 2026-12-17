@@ -434,7 +434,12 @@ impl Applier<'_> {
                         return self
                             .err(format!("inherited column {} has a type conflict", ident(&column.name)));
                     }
-                    Some(existing) => existing.not_null |= column.not_null,
+                    Some(existing) => {
+                        if column.not_null && !existing.not_null {
+                            existing.not_null = true;
+                            existing.not_null_name = column.not_null_name;
+                        }
+                    }
                     None => table.columns.push(column),
                 }
             }
@@ -449,8 +454,20 @@ impl Applier<'_> {
                 TableElement::Like { table: source, options } => self.like(&mut table, source, options)?,
             }
         }
+        // `NOT NULL col` in the table, for an inherited column, takes the
+        // table's name rather than the parent's.
+        let unnamed: Vec<String> = pending
+            .iter()
+            .filter_map(|p| match (&p.kind, &p.name) {
+                (TableConstraintKind::NotNull(column), None) => Some(truncate(&column.name)),
+                _ => None,
+            })
+            .collect();
         for constraint in pending {
             self.add_constraint(&mut table, constraint, &mut vec![])?;
+        }
+        for column in table.columns.iter_mut().filter(|c| c.inherited && unnamed.contains(&c.name)) {
+            column.not_null_name = None;
         }
 
         if let Some(partition_by) = &create.partition_by {
@@ -558,6 +575,7 @@ impl Applier<'_> {
     ) -> R<()> {
         let name = truncate(&def.name.name);
         let existing = table.columns.iter().position(|c| c.name == name);
+        let mut was_inherited = false;
         let index = match (&def.data_type, existing) {
             (None, Some(index)) if allow_typeless => index,
             (None, _) => return self.err_at(def.name.span, format!("column {} does not exist", def.name)),
@@ -569,6 +587,7 @@ impl Applier<'_> {
                         if table.columns[index].inherited && table.columns[index].data_type == data_type =>
                     {
                         table.columns[index].inherited = false;
+                        was_inherited = true;
                         index
                     }
                     Some(_) => {
@@ -602,6 +621,10 @@ impl Applier<'_> {
                     column.not_null = true;
                     if let Some(name) = &constraint.name {
                         column.not_null_name = Some(truncate(&name.name));
+                    } else if was_inherited {
+                        // Declared by the child, it takes the child's name,
+                        // not its parent's.
+                        column.not_null_name = None;
                     }
                     continue;
                 }

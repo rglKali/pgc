@@ -1,0 +1,3 @@
+CREATE SCHEMA old_s; CREATE TABLE old_s.t (a int);
+CREATE EXTENSION IF NOT EXISTS pgcrypto;
+CREATE TABLE keep (a int);

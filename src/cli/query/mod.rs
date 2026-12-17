@@ -13,7 +13,7 @@ use pgc::query::{Analysis, Type};
 use crate::config::Config;
 use crate::input::{self, Source};
 use crate::report::Reporter;
-use crate::schema::plural;
+use crate::report::plural;
 use source::{Kind, Query};
 
 /// The queries of the query files, analysed against the schema files.

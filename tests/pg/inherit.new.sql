@@ -1,0 +1,10 @@
+create table g1 (a integer not null, b integer);
+create table gx3 (a integer not null, b integer) inherits (g1);
+create table p2 (a integer);
+create table p3 (a integer not null);
+create table c3 () inherits (p2, p3);
+create table k1 () inherits (g1);
+create table k2 (not null a) inherits (g1);
+create table k3 (a integer not null) inherits (p2);
+create table k4 (b int, not null b) inherits (g1);
+create table k5 (a int constraint mine not null) inherits (g1);
