@@ -17,6 +17,7 @@ mod lexer;
 mod parser;
 mod power;
 mod printer;
+pub mod query;
 pub mod schema;
 
 pub use error::{ErrorKind, ParseError};

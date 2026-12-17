@@ -1,0 +1,195 @@
+//! Names in generated code.
+
+/// The words of a name: `GetUserByID`, `get_user_by_id` and `user-id` all
+/// split into lower case words.
+pub fn words(name: &str) -> Vec<String> {
+    let mut words: Vec<String> = Vec::new();
+    let mut current = String::new();
+    let chars: Vec<char> = name.chars().collect();
+    for (i, &c) in chars.iter().enumerate() {
+        if !c.is_alphanumeric() {
+            if !current.is_empty() {
+                words.push(std::mem::take(&mut current));
+            }
+            continue;
+        }
+        // A new word at a capital after a lower case letter or digit, or
+        // before a lower case letter in a run of capitals: `ByID`, `HTTPServer`.
+        let previous = i.checked_sub(1).map(|j| chars[j]);
+        let next = chars.get(i + 1);
+        let boundary = c.is_uppercase()
+            && (previous.is_some_and(|p| p.is_lowercase() || p.is_ascii_digit())
+                || (previous.is_some_and(char::is_uppercase) && next.is_some_and(|n| n.is_lowercase())));
+        if boundary && !current.is_empty() {
+            words.push(std::mem::take(&mut current));
+        }
+        current.extend(c.to_lowercase());
+    }
+    if !current.is_empty() {
+        words.push(current);
+    }
+    words
+}
+
+/// Words that Go spells in capitals.
+const INITIALISMS: &[&str] = &[
+    "acl", "api", "ascii", "cpu", "css", "dns", "eof", "guid", "html", "http", "https", "id", "ip", "json",
+    "lhs", "qps", "ram", "rhs", "rpc", "sla", "smtp", "sql", "ssh", "tcp", "tls", "ttl", "udp", "ui", "uid",
+    "uri", "url", "utf8", "uuid", "vm", "xml", "xsrf", "xss",
+];
+
+fn go_word(word: &str) -> String {
+    if INITIALISMS.contains(&word) {
+        return word.to_uppercase();
+    }
+    let mut chars = word.chars();
+    chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+}
+
+/// `GetUserByID`, for exported Go names.
+pub fn go_exported(name: &str) -> String {
+    let name: String = words(name).iter().map(|w| go_word(w)).collect();
+    match name.chars().next() {
+        Some(c) if c.is_ascii_digit() => format!("X{name}"),
+        None => "X".into(),
+        _ => name,
+    }
+}
+
+const GO_KEYWORDS: &[&str] = &[
+    "break",
+    "case",
+    "chan",
+    "const",
+    "continue",
+    "default",
+    "defer",
+    "else",
+    "fallthrough",
+    "for",
+    "func",
+    "go",
+    "goto",
+    "if",
+    "import",
+    "interface",
+    "map",
+    "package",
+    "range",
+    "return",
+    "select",
+    "struct",
+    "switch",
+    "type",
+    "var",
+    "ctx",
+    "q",
+    "err",
+    "rows",
+    "row",
+    "items",
+    "tag",
+    "r",
+];
+
+/// `userID`, for Go parameters. Avoids keywords and the names the generated
+/// code uses itself.
+pub fn go_local(name: &str) -> String {
+    let words = words(name);
+    let mut out = String::new();
+    for (i, word) in words.iter().enumerate() {
+        if i == 0 {
+            out.push_str(word);
+        } else {
+            out.push_str(&go_word(word));
+        }
+    }
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out = format!("v{out}");
+    }
+    if GO_KEYWORDS.contains(&out.as_str()) { format!("{out}_") } else { out }
+}
+
+/// Whether a name can be a Go package's.
+pub fn go_package(name: &str) -> bool {
+    name.starts_with(|c: char| c.is_ascii_lowercase())
+        && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_')
+        && !GO_KEYWORDS[..25].contains(&name)
+}
+
+const PYTHON_KEYWORDS: &[&str] = &[
+    "False", "None", "True", "and", "as", "assert", "async", "await", "break", "class", "continue", "def",
+    "del", "elif", "else", "except", "finally", "for", "from", "global", "if", "import", "in", "is",
+    "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
+];
+
+/// `user_id`, for Python names.
+pub fn snake(name: &str) -> String {
+    let mut out = words(name).join("_");
+    if out.is_empty() || out.starts_with(|c: char| c.is_ascii_digit()) {
+        out = format!("v_{out}");
+    }
+    out
+}
+
+/// A Python parameter: avoids keywords and the names the generated code
+/// uses itself.
+pub fn python_local(name: &str) -> String {
+    let out = snake(name);
+    let taken =
+        PYTHON_KEYWORDS.contains(&out.as_str()) || ["conn", "r", "rows", "tag"].contains(&out.as_str());
+    if taken { format!("{out}_") } else { out }
+}
+
+/// A dataclass field: only keywords are a problem there.
+pub fn python_field(name: &str) -> String {
+    let out = snake(name);
+    if PYTHON_KEYWORDS.contains(&out.as_str()) { format!("{out}_") } else { out }
+}
+
+/// `GetUser`, for Python classes.
+pub fn pascal(name: &str) -> String {
+    let name: String = words(name)
+        .iter()
+        .map(|w| {
+            let mut chars = w.chars();
+            chars.next().map_or_else(String::new, |first| first.to_uppercase().chain(chars).collect())
+        })
+        .collect();
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { format!("X{name}") } else { name }
+}
+
+/// Makes each name unique by adding `_2`, `_3` and so on.
+pub fn unique(names: Vec<String>) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for name in names {
+        let mut candidate = name.clone();
+        let mut n = 2;
+        while out.contains(&candidate) {
+            candidate = format!("{name}_{n}");
+            n += 1;
+        }
+        out.push(candidate);
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn names() {
+        assert_eq!(words("GetUserByID"), ["get", "user", "by", "id"]);
+        assert_eq!(words("HTTPServer"), ["http", "server"]);
+        assert_eq!(go_exported("get_user_by_id"), "GetUserByID");
+        assert_eq!(go_exported("created_at"), "CreatedAt");
+        assert_eq!(go_local("user_id"), "userID");
+        assert_eq!(go_local("type"), "type_");
+        assert!(go_package("store") && !go_package("go") && !go_package("Store"));
+        assert_eq!(snake("GetUserByID"), "get_user_by_id");
+        assert_eq!(python_local("from"), "from_");
+        assert_eq!(pascal("get_user"), "GetUser");
+        assert_eq!(unique(vec!["id".into(), "id".into(), "name".into()]), ["id", "id_2", "name"]);
+    }
+}

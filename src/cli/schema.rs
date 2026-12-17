@@ -57,7 +57,22 @@ pub fn plural(count: usize) -> &'static str {
 }
 
 /// The schema as the schema files describe it.
+/// The schema the schema files describe, for generating code: statements
+/// the model leaves out are not counted.
+pub fn schema_catalog(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<Catalog> {
+    desired_with(config, verbose, !verbose, reporter).map(|(catalog, _)| catalog)
+}
+
 fn desired(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<(Catalog, usize)> {
+    desired_with(config, verbose, false, reporter)
+}
+
+fn desired_with(
+    config: &Config,
+    verbose: bool,
+    quiet: bool,
+    reporter: &mut Reporter,
+) -> Option<(Catalog, usize)> {
     if !config.schema.exists() {
         reporter.error(&format!(
             "no schema files: {} does not exist\n  \
@@ -73,7 +88,7 @@ fn desired(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<(C
         reporter.error(&format!("no .sql files in {}", config.schema.display()));
         return None;
     }
-    let catalog = load(&sources, verbose, false, reporter)?;
+    let catalog = load(&sources, verbose, quiet, reporter)?;
     Some((catalog, sources.len()))
 }
 

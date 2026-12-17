@@ -4,6 +4,7 @@
 mod config;
 mod input;
 mod migrations;
+mod query;
 mod report;
 mod schema;
 mod summary;
@@ -41,6 +42,7 @@ The usual loop:
   pgc schema diff             see the SQL that would get there
   pgc schema gen              write it as a migration to review
   pgc schema apply            run new migrations on the database
+  pgc query go                write Go for the queries (or: pgc query py)
 
 Settings come from flags, then environment variables, then pgc.toml (looked
 for in the current directory and those above it), then defaults:
@@ -49,11 +51,72 @@ for in the current directory and those above it), then defaults:
   --migrations   PGC_MIGRATIONS    [schema] migrations   default: migrations
   --db           PGC_DATABASE_URL  [database] url        also read: DATABASE_URL
   --queries      PGC_QUERIES       [query] dir           default: queries
+  --out          PGC_GO_OUT        [query.go] out        default: db
+  --package      PGC_GO_PACKAGE    [query.go] package    default: the out directory's name
+  --out          PGC_PY_OUT        [query.py] out        default: db
   --config       PGC_CONFIG        the settings file     default: pgc.toml
 
 Output that commands produce, such as SQL, goes to standard output. Errors,
 warnings and progress go to standard error. The exit status is 0 on success
 and 1 on any error.";
+
+const SCHEMA_LONG_ABOUT: &str = "\
+Manage the schema declaratively.
+
+The schema files describe the schema as it should be. The migrations are what
+gets a database there: replayed one after the other, they must make exactly the
+schema the files describe. `diff`, `gen` and `check` compare the two without a
+database. `apply` and `status` connect to one.";
+
+const SCHEMA_AFTER_LONG_HELP: &str = "\
+Examples:
+  pgc schema diff                  the SQL the migrations are missing
+  pgc schema gen add_orders        write it to migrations/<time>_add_orders.sql
+  pgc schema apply --dry-run       what apply would do, without doing it
+  pgc schema apply                 generate if needed, then run new migrations
+  pgc schema check                 for CI: fail if a migration is missing";
+
+const QUERY_LONG_ABOUT: &str = "\
+Write typed functions for SQL queries: Go for pgx/v5, Python for asyncpg.
+
+Queries live in .sql files in the query directory. Each starts with a line that
+names it and says what it returns, then optional comment lines that document
+it, then the SQL:
+
+  -- name: GetUser :one
+  -- GetUser finds a user by email.
+  SELECT id, name FROM users WHERE email = @email;
+
+What a query returns:
+
+  :one       one row, or none                Go: (Row, error), pgx.ErrNoRows if none
+                                             Python: Row | None
+  :many      any number of rows              Go: ([]Row, error)   Python: list[Row]
+  :exec      nothing                         Go: error            Python: None
+  :execrows  the number of rows it changed   Go: (int64, error)   Python: int
+
+A query with one column returns that column's value rather than a row type.
+
+Parameters are written @name, or $1, $2 and so on; not both in one query.
+
+Types come from the schema files alone; no database is used. A parameter takes
+the type of what it is compared with or stored in: in `email = @email` it is
+the type of the email column. Where nothing says, add a cast: `@since::date`.
+Results are typed by their columns, casts, operators and functions; pgc says
+where it cannot tell and a cast is needed.
+
+Nullability: columns without NOT NULL, the far side of outer joins, and most
+aggregates can be NULL, and are pointers in Go and `| None` in Python. A
+parameter can be NULL if it is tested with IS NULL, used in coalesce(), or
+stored in a column that allows NULL. To override a result column, end its
+alias with ! (never NULL) or ? (may be NULL): `SELECT max(id) AS \"top!\"`.";
+
+const QUERY_AFTER_LONG_HELP: &str = "\
+Examples:
+  pgc query new GetUser          start a query in queries/get_user.sql
+  pgc query check                show the types pgc works out for each query
+  pgc query go                   write db/queries.go
+  pgc query py --out app/db      write app/db/queries.py";
 
 #[derive(Parser)]
 #[command(
@@ -105,8 +168,12 @@ schema/, migrations/ and queries/ directories. Existing files are kept.")]
     Init,
 
     /// Manage the schema: see, generate and apply migrations
-    #[command(subcommand)]
+    #[command(subcommand, long_about = SCHEMA_LONG_ABOUT, after_long_help = SCHEMA_AFTER_LONG_HELP)]
     Schema(SchemaCommand),
+
+    /// Write typed Go or Python functions for SQL queries
+    #[command(subcommand, long_about = QUERY_LONG_ABOUT, after_long_help = QUERY_AFTER_LONG_HELP)]
+    Query(QueryCommand),
 
     /// Print SQL in a normalised form
     #[command(long_about = "\
@@ -128,22 +195,6 @@ are not kept.")]
 }
 
 #[derive(Subcommand)]
-#[command(
-    long_about = "\
-Manage the schema declaratively.
-
-The schema files describe the schema as it should be. The migrations are what
-gets a database there: replayed one after the other, they must make exactly the
-schema the files describe. `diff`, `gen` and `check` compare the two without a
-database. `apply` and `status` connect to one.",
-    after_long_help = "\
-Examples:
-  pgc schema diff                  the SQL the migrations are missing
-  pgc schema gen add_orders        write it to migrations/<time>_add_orders.sql
-  pgc schema apply --dry-run       what apply would do, without doing it
-  pgc schema apply                 generate if needed, then run new migrations
-  pgc schema check                 for CI: fail if a migration is missing"
-)]
 enum SchemaCommand {
     /// Print the SQL that the migrations are missing to make the schema
     #[command(long_about = "\
@@ -225,6 +276,86 @@ schema files: give them as arguments.")]
     },
 }
 
+#[derive(Subcommand)]
+enum QueryCommand {
+    /// Start a new query file, or add a query to one
+    #[command(long_about = "\
+Write a template query to the query directory, in a file named after it
+(GetUser goes in get_user.sql), or add it to the end of --file. Replace its
+SQL, then run `pgc query check`.")]
+    New {
+        /// The query's name, such as GetUser. It names the generated function.
+        name: String,
+        /// What the query returns. See `pgc query --help`.
+        #[arg(long = "returns", value_enum, default_value = "one", value_name = "KIND")]
+        kind: NewKind,
+        /// The file to add the query to.
+        #[arg(long, value_name = "FILE")]
+        file: Option<PathBuf>,
+    },
+
+    /// Show each query's parameters and result columns, with their types
+    #[command(long_about = "\
+Check every query against the schema files, and print each query's parameters
+and result columns with their types, a ? marking those that can be NULL:
+
+  GetUser :one(@email text) -> id int8, name text?
+
+Fails on any error, as `go` and `py` would: for CI and pre-commit hooks.")]
+    Check,
+
+    /// Write Go for pgx/v5
+    #[command(long_about = "\
+Write queries.go: a Queries type with a method for each query, a struct for
+each result row, and a string type with constants for each enum used.
+
+  q := db.New(pool)              // a *pgxpool.Pool, *pgx.Conn or pgx.Tx
+  user, err := q.GetUser(ctx, \"a@example.com\")
+
+Types: integers are int16, int32 and int64; text is string; timestamps and
+dates are time.Time; uuid is uuid.UUID (github.com/google/uuid); numeric,
+interval and time are pgtype's; json and jsonb are []byte; arrays are slices.
+Values that can be NULL are pointers, except slices, []byte and pgtype values,
+which have a NULL of their own.")]
+    Go {
+        /// The directory to write queries.go to [default: db]
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+        /// The Go package name [default: the out directory's name]
+        #[arg(long, value_name = "NAME")]
+        package: Option<String>,
+    },
+
+    /// Write Python for asyncpg
+    #[command(long_about = "\
+Write queries.py: an async function for each query, a frozen dataclass for
+each result row, and an enum.StrEnum for each enum used. Needs Python 3.11.
+
+  user = await queries.get_user(conn, email=\"a@example.com\")
+
+The first argument is an asyncpg connection or pool; parameters are keyword
+arguments. Types: integers are int, numeric is decimal.Decimal, timestamps are
+datetime.datetime, uuid is uuid.UUID, json and jsonb are str (asyncpg's
+default), arrays are lists. Values that can be NULL are `T | None`.")]
+    Py {
+        /// The directory to write queries.py to [default: db]
+        #[arg(long, value_name = "DIR")]
+        out: Option<PathBuf>,
+    },
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
+enum NewKind {
+    /// One row, or none
+    One,
+    /// Any number of rows
+    Many,
+    /// Nothing
+    Exec,
+    /// The number of rows changed
+    Execrows,
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     let mut reporter = Reporter::new();
@@ -262,6 +393,23 @@ fn main() -> ExitCode {
                     SchemaCommand::Show { paths, sql } => {
                         schema::show(&config, &paths, sql, verbose, &mut reporter)
                     }
+                },
+                Command::Query(command) => match command {
+                    QueryCommand::New { name, kind, file } => {
+                        use query::QueryKind;
+                        let kind = match kind {
+                            NewKind::One => QueryKind::One,
+                            NewKind::Many => QueryKind::Many,
+                            NewKind::Exec => QueryKind::Exec,
+                            NewKind::Execrows => QueryKind::ExecRows,
+                        };
+                        query::new(&config, &name, kind, file, &mut reporter)
+                    }
+                    QueryCommand::Check => query::check(&config, verbose, &mut reporter),
+                    QueryCommand::Go { out, package } => {
+                        query::go(&config, out, package, verbose, &mut reporter)
+                    }
+                    QueryCommand::Py { out } => query::py(&config, out, verbose, &mut reporter),
                 },
                 Command::Fmt { .. } | Command::Parse { .. } => unreachable!(),
             },

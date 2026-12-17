@@ -20,7 +20,7 @@
 mod apply;
 mod builtin_types;
 mod diff;
-mod expr;
+pub(crate) mod expr;
 mod names;
 mod render;
 
@@ -454,6 +454,11 @@ fn integer_range(data_type: &str) -> (i64, i64) {
         "int4" => (i32::MIN.into(), i32::MAX.into()),
         _ => (i64::MIN, i64::MAX),
     }
+}
+
+/// Whether `name` is a type that PostgreSQL defines in `pg_catalog`.
+pub(crate) fn is_builtin_type(name: &str) -> bool {
+    builtin_types::BUILTIN_TYPES.binary_search(&name).is_ok()
 }
 
 #[cfg(test)]

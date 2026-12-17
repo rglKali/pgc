@@ -78,3 +78,110 @@ fn psql_commands_from_pg_dump_are_skipped() {
     // The error is on the right line, so the commands kept their lines.
     assert!(text(&output.stderr).contains("<stdin>:4:14"), "{}", text(&output.stderr));
 }
+
+/// A project in a fresh temporary directory, with the given files.
+fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
+    let dir = std::env::temp_dir().join(format!("pgc-cli-{name}-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    dir
+}
+
+fn pgc_in(dir: &std::path::Path, args: &[&str]) -> Output {
+    Command::new(env!("CARGO_BIN_EXE_pgc"))
+        .args(args)
+        .current_dir(dir)
+        .env_remove("NO_COLOR")
+        .output()
+        .unwrap()
+}
+
+const SCHEMA: &str = "CREATE TYPE mood AS ENUM ('happy', 'sad');
+CREATE TABLE people (id bigint PRIMARY KEY, name text NOT NULL, mood mood, born date);
+";
+
+const QUERIES: &str = "-- name: GetPerson :one
+-- GetPerson finds a person.
+SELECT id, name, mood FROM people WHERE id = @id;
+
+-- name: CountByMood :one
+SELECT count(*) FROM people WHERE mood = @mood;
+
+-- name: Rename :execrows
+UPDATE people SET name = @name WHERE id = @id;
+";
+
+#[test]
+fn query_check_shows_the_types() {
+    let dir = project("check", &[("schema/s.sql", SCHEMA), ("queries/people.sql", QUERIES)]);
+    let output = pgc_in(&dir, &["query", "check"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "GetPerson :one(@id int8) -> id int8, name text, mood public.mood?\n\
+         CountByMood :one(@mood public.mood) -> count int8\n\
+         Rename :execrows(@name text, @id int8)\n"
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn query_go_and_py_write_code() {
+    let dir = project("gen", &[("schema/s.sql", SCHEMA), ("queries/people.sql", QUERIES)]);
+    let output = pgc_in(&dir, &["query", "go", "--out", "internal/store"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let go = std::fs::read_to_string(dir.join("internal/store/queries.go")).unwrap();
+    assert!(go.contains("package store\n"), "{go}");
+    assert!(go.contains("const getPerson = `SELECT id, name, mood FROM people WHERE id = $1`"), "{go}");
+    assert!(go.contains("\tMood *Mood\n"), "{go}");
+    assert!(go.contains("\tMoodHappy Mood = \"happy\"\n"), "{go}");
+    assert!(
+        go.contains("func (q *Queries) Rename(ctx context.Context, name string, id int64) (int64, error) {"),
+        "{go}"
+    );
+
+    let output = pgc_in(&dir, &["query", "py"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let py = std::fs::read_to_string(dir.join("db/queries.py")).unwrap();
+    assert!(py.contains("class Mood(enum.StrEnum):"), "{py}");
+    assert!(py.contains("    mood: Mood | None\n"), "{py}");
+    assert!(py.contains("async def rename(conn: Connection, *, name: str, id: int) -> int:"), "{py}");
+    assert!(py.contains("mood=None if r[2] is None else Mood(r[2])"), "{py}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn query_errors_point_at_the_query_file() {
+    let queries = "-- name: Bad :one\nSELECT id FROM people WHERE name = @some_name AND nope = 1;\n";
+    let dir = project("errors", &[("schema/s.sql", SCHEMA), ("queries/bad.sql", queries)]);
+    let output = pgc_in(&dir, &["query", "go"]);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(stderr.starts_with("error: column nope does not exist\n --> queries/bad.sql:2:51\n"), "{stderr}");
+    assert!(!dir.join("db").exists(), "nothing is written on errors");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn query_new_starts_and_extends_files() {
+    let dir = project("new", &[("schema/s.sql", SCHEMA)]);
+    assert!(pgc_in(&dir, &["query", "new", "get_person"]).status.success());
+    assert!(
+        pgc_in(
+            &dir,
+            &["query", "new", "ListPeople", "--returns", "many", "--file", "queries/get_person.sql"]
+        )
+        .status
+        .success()
+    );
+    let file = std::fs::read_to_string(dir.join("queries/get_person.sql")).unwrap();
+    assert!(file.starts_with("-- name: GetPerson :one\n"), "{file}");
+    assert!(file.contains("\n\n-- name: ListPeople :many\n"), "{file}");
+    let again = pgc_in(&dir, &["query", "new", "GetPerson", "--file", "queries/get_person.sql"]);
+    assert!(!again.status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}

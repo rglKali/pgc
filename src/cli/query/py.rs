@@ -1,0 +1,302 @@
+//! Python code for asyncpg: an async function per query, and a frozen
+//! dataclass per result row.
+
+use std::collections::BTreeSet;
+
+use pgc::query::{Analysis, Type};
+use pgc::schema::QualifiedName;
+
+use super::names::{pascal, python_field, python_local, snake, unique, words};
+use super::source::{Kind, Query};
+
+/// A Python type, and the modules it needs.
+struct PyType {
+    name: String,
+    imports: Vec<&'static str>,
+}
+
+fn py_type(ty: &Type, nullable: bool) -> Result<PyType, String> {
+    let plain = |name: &str| PyType { name: name.to_string(), imports: vec![] };
+    let with = |name: &str, import: &'static str| PyType { name: name.to_string(), imports: vec![import] };
+    let base = match ty {
+        Type::Builtin(name) => match name.as_str() {
+            "bool" => plain("bool"),
+            "int2" | "int4" | "int8" | "oid" => plain("int"),
+            "float4" | "float8" => plain("float"),
+            "numeric" | "money" => with("decimal.Decimal", "decimal"),
+            "text" | "varchar" | "bpchar" | "char" | "name" | "xml" | "bit" | "varbit" | "tsvector"
+            | "tsquery" | "regclass" | "regtype" | "macaddr" | "macaddr8" => plain("str"),
+            // asyncpg passes JSON as text unless a codec is set.
+            "json" | "jsonb" => plain("str"),
+            "bytea" => plain("bytes"),
+            "uuid" => with("uuid.UUID", "uuid"),
+            "timestamp" | "timestamptz" => with("datetime.datetime", "datetime"),
+            "date" => with("datetime.date", "datetime"),
+            "time" | "timetz" => with("datetime.time", "datetime"),
+            "interval" => with("datetime.timedelta", "datetime"),
+            "inet" => with("ipaddress.IPv4Interface | ipaddress.IPv6Interface", "ipaddress"),
+            "cidr" => with("ipaddress.IPv4Network | ipaddress.IPv6Network", "ipaddress"),
+            other => return Err(format!("pgc has no Python type for {other} yet; cast it, such as ::text")),
+        },
+        Type::Enum { name, .. } => plain(&enum_name(name)),
+        Type::Array(element) => {
+            let element = py_type(element, false)?;
+            PyType { name: format!("list[{}]", element.name), imports: element.imports }
+        }
+        Type::Other(_) | Type::Unknown => plain("str"),
+        Type::Composite(name) => {
+            return Err(format!(
+                "pgc cannot return the composite type {name} yet; select its fields instead"
+            ));
+        }
+    };
+    Ok(if nullable { PyType { name: format!("{} | None", base.name), ..base } } else { base })
+}
+
+fn enum_name(name: &QualifiedName) -> String {
+    if name.schema == "public" {
+        pascal(&name.name)
+    } else {
+        pascal(&format!("{}_{}", name.schema, name.name))
+    }
+}
+
+fn enums(ty: &Type, out: &mut Vec<(QualifiedName, Vec<String>)>) {
+    match ty {
+        Type::Enum { name, labels } if !out.iter().any(|(n, _)| n == name) => {
+            out.push((name.clone(), labels.clone()))
+        }
+        Type::Array(element) => enums(element, out),
+        _ => {}
+    }
+}
+
+/// The expression that turns a value from asyncpg into the declared type:
+/// enums arrive as strings.
+fn convert(value: &str, ty: &Type, nullable: bool) -> String {
+    let converted = match ty {
+        Type::Enum { name, .. } => format!("{}({value})", enum_name(name)),
+        Type::Array(element) if matches!(**element, Type::Enum { .. }) => {
+            format!("[{} for v in {value}]", convert("v", element, false))
+        }
+        _ => return value.to_string(),
+    };
+    if nullable { format!("None if {value} is None else {converted}") } else { converted }
+}
+
+/// The line length of generated code: ruff's and black's default.
+const WIDTH: usize = 88;
+
+/// A call, on one line if it fits after `indent` columns, else as ruff
+/// formats it: one argument a line, with a trailing comma.
+fn call(function: &str, args: &[String], indent: usize) -> String {
+    let line = format!("{function}({})", args.join(", "));
+    if indent + line.len() <= WIDTH && !line.contains('\n') {
+        return line;
+    }
+    let pad = " ".repeat(indent);
+    let one_line = format!("{function}(\n{pad}    {}\n{pad})", args.join(", "));
+    if one_line.lines().all(|l| l.len() <= WIDTH) {
+        return one_line;
+    }
+    let mut out = format!("{function}(\n");
+    for arg in args {
+        out.push_str(&format!("{pad}    {arg},\n"));
+    }
+    out.push_str(&format!("{pad})"));
+    out
+}
+
+/// A Python string literal of the SQL.
+fn string(sql: &str) -> String {
+    let escaped = sql.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
+    // The constant's name and ` = """` take some of the first line.
+    if sql.contains('\n') || sql.len() > WIDTH - 40 {
+        format!("\"\"\"\n{escaped}\n\"\"\"")
+    } else {
+        format!("\"\"\"{escaped}\"\"\"")
+    }
+}
+
+fn enum_member(label: &str) -> String {
+    let name = words(label).join("_").to_uppercase();
+    if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { format!("V_{name}") } else { name }
+}
+
+pub fn generate(queries: &[(&Query, &Analysis)]) -> Result<String, (usize, String)> {
+    let mut imports: BTreeSet<&'static str> = ["dataclasses", "typing"].into();
+    let mut enum_types = Vec::new();
+    let mut body = String::new();
+
+    for (index, (query, analysis)) in queries.iter().enumerate() {
+        let fail = |message: String| (index, message);
+        let function = python_local(&snake(&query.name));
+        let constant = snake(&query.name).to_uppercase();
+        for param in &analysis.params {
+            enums(&param.ty, &mut enum_types);
+        }
+        for column in &analysis.columns {
+            enums(&column.ty, &mut enum_types);
+        }
+
+        let param_names = unique(
+            analysis
+                .params
+                .iter()
+                .enumerate()
+                .map(|(i, p)| {
+                    let name = query.named_params.get(i).cloned().or_else(|| p.name.clone());
+                    python_local(&name.unwrap_or_else(|| format!("arg{}", i + 1)))
+                })
+                .collect(),
+        );
+        let mut params = Vec::new();
+        for (param, name) in analysis.params.iter().zip(&param_names) {
+            let ty = py_type(&param.ty, param.nullable).map_err(|e| fail(format!("{name}: {e}")))?;
+            imports.extend(ty.imports);
+            params.push(format!("{name}: {}", ty.name));
+        }
+
+        let returns_rows = matches!(query.kind, Kind::One | Kind::Many);
+        if returns_rows && analysis.columns.is_empty() {
+            return Err(fail(format!(
+                "{} returns no columns, so it should be :exec or :execrows",
+                query.kind.as_str()
+            )));
+        }
+        let field_names = unique(analysis.columns.iter().map(|c| python_field(&c.name)).collect());
+        let mut fields = Vec::new();
+        for (column, field) in analysis.columns.iter().zip(&field_names) {
+            let ty = py_type(&column.ty, column.nullable)
+                .map_err(|e| fail(format!("column {}: {e}", column.name)))?;
+            imports.extend(ty.imports);
+            fields.push((field.clone(), ty.name));
+        }
+        let single = analysis.columns.len() == 1;
+        let row_class = format!("{}Row", pascal(&query.name));
+        let row_type = if single { fields[0].1.clone() } else { row_class.clone() };
+
+        body.push_str(&format!("{constant} = {}\n\n\n", string(&query.sql)));
+        if returns_rows && !single {
+            body.push_str("@dataclasses.dataclass(frozen=True, slots=True)\n");
+            body.push_str(&format!("class {row_class}:\n"));
+            for (field, ty) in &fields {
+                body.push_str(&format!("    {field}: {ty}\n"));
+            }
+            body.push_str("\n\n");
+        }
+        // The row, built from a record `r`, at an indent.
+        let build = |indent: usize| -> String {
+            if single {
+                return convert("r[0]", &analysis.columns[0].ty, analysis.columns[0].nullable);
+            }
+            let values: Vec<String> = analysis
+                .columns
+                .iter()
+                .enumerate()
+                .zip(&field_names)
+                .map(|((i, c), field)| format!("{field}={}", convert(&format!("r[{i}]"), &c.ty, c.nullable)))
+                .collect();
+            call(&row_class, &values, indent)
+        };
+        let result = match query.kind {
+            Kind::One => format!("{row_type} | None"),
+            Kind::Many => format!("list[{row_type}]"),
+            Kind::Exec => "None".into(),
+            Kind::ExecRows => "int".into(),
+        };
+        let mut signature = vec!["conn: Connection".to_string()];
+        if !params.is_empty() {
+            signature.push("*".into());
+            signature.extend(params);
+        }
+        let definition = format!("async def {function}({}) -> {result}:", signature.join(", "));
+        if definition.len() <= WIDTH {
+            body.push_str(&definition);
+        } else {
+            body.push_str(&format!("async def {function}(\n"));
+            for part in &signature {
+                body.push_str(&format!("    {part},\n"));
+            }
+            body.push_str(&format!(") -> {result}:"));
+        }
+        body.push('\n');
+        if !query.doc.is_empty() {
+            if query.doc.len() == 1 {
+                body.push_str(&format!("    \"\"\"{}\"\"\"\n", query.doc[0]));
+            } else {
+                body.push_str(&format!("    \"\"\"{}\n", query.doc[0]));
+                for line in &query.doc[1..] {
+                    if line.is_empty() { body.push('\n') } else { body.push_str(&format!("    {line}\n")) }
+                }
+                body.push_str("    \"\"\"\n");
+            }
+        }
+        let mut args = vec![constant.clone()];
+        args.extend(param_names.iter().cloned());
+        let await_call = |method: &str, prefix: &str| {
+            format!("    {prefix}{}\n", call(&format!("await conn.{method}"), &args, 4 + prefix.len()))
+        };
+        match query.kind {
+            Kind::One => {
+                body.push_str(&await_call("fetchrow", "r = "));
+                body.push_str("    if r is None:\n        return None\n");
+                let line = format!("    return {}", build(11));
+                if line.len() <= WIDTH || single {
+                    body.push_str(&format!("{line}\n"));
+                } else {
+                    body.push_str(&format!("    return {}\n", build(4)));
+                }
+            }
+            Kind::Many => {
+                body.push_str(&await_call("fetch", "rows = "));
+                let line = format!("    return [{} for r in rows]", build(12));
+                if line.len() <= WIDTH && !line.contains('\n') {
+                    body.push_str(&format!("{line}\n"));
+                } else {
+                    body.push_str(&format!(
+                        "    return [\n        {}\n        for r in rows\n    ]\n",
+                        build(8)
+                    ));
+                }
+            }
+            Kind::Exec => body.push_str(&await_call("execute", "")),
+            Kind::ExecRows => {
+                body.push_str(&await_call("execute", "tag = "));
+                body.push_str("    # Such as \"UPDATE 3\".\n    return int(tag.rsplit(\" \", 1)[-1])\n");
+            }
+        }
+        body.push_str("\n\n");
+    }
+
+    if !enum_types.is_empty() {
+        imports.insert("enum");
+    }
+    let mut out =
+        String::from("# Code generated by pgc. DO NOT EDIT.\n\nfrom __future__ import annotations\n\n");
+    for import in &imports {
+        out.push_str(&format!("import {import}\n"));
+    }
+    out.push_str("\nimport asyncpg\n\n\n");
+    out.push_str(
+        "class Connection(typing.Protocol):\n    \
+         \"\"\"Where queries run: an asyncpg connection or pool.\"\"\"\n\n    \
+         async def execute(self, query: str, *args: typing.Any) -> str: ...\n\n    \
+         async def fetch(self, query: str, *args: typing.Any) -> list[asyncpg.Record]: ...\n\n    \
+         async def fetchrow(\n        self, query: str, *args: typing.Any\n    ) -> asyncpg.Record | None: ...\n\n\n",
+    );
+    for (name, labels) in &enum_types {
+        out.push_str(&format!(
+            "class {}(enum.StrEnum):\n    \"\"\"The enum {name}.\"\"\"\n\n",
+            enum_name(name)
+        ));
+        let members = unique(labels.iter().map(|l| enum_member(l)).collect());
+        for (member, label) in members.iter().zip(labels) {
+            out.push_str(&format!("    {member} = {label:?}\n"));
+        }
+        out.push_str("\n\n");
+    }
+    out.push_str(body.trim_end());
+    out.push('\n');
+    Ok(out)
+}

@@ -154,18 +154,22 @@ dir = "schema"
 migrations = "migrations"
 
 [database]
-# The database `pgc schema apply` and `pgc query` connect to. Better set
-# with PGC_DATABASE_URL or DATABASE_URL, to keep passwords out of the file.
+# The database `pgc schema apply` and `pgc schema status` connect to; no
+# other command needs one. Better set with PGC_DATABASE_URL or DATABASE_URL,
+# to keep passwords out of the file.
 # url = "postgres://localhost/app"
 
 [query]
-# SQL files of named queries, see `pgc query new --help`.
+# SQL files of named queries, see `pgc query --help`.
 dir = "queries"
 
 [query.go]
+# Where `pgc query go` writes queries.go.
 out = "db"
+# The Go package name; by default, the name of the out directory.
 # package = "db"
 
 [query.py]
+# Where `pgc query py` writes queries.py.
 out = "db"
 "#;

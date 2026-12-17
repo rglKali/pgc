@@ -53,7 +53,7 @@ pub(super) fn rename_column(expr: &mut Expr, from: &str, to: &str, qualifiers: &
 /// The name PostgreSQL gives the result of an expression, as its
 /// `FigureColname` does, with how sure it is: 2 for a name from the
 /// expression itself, 1 for a fallback such as a type name.
-pub(super) fn figure_colname(expr: &Expr) -> Option<(String, u8)> {
+pub(crate) fn figure_colname(expr: &Expr) -> Option<(String, u8)> {
     let name = |text: &str, strength| Some((text.to_string(), strength));
     match &expr.kind {
         ExprKind::Column(name) if !name.0.is_empty() => Some((name.name().to_string(), 2)),
