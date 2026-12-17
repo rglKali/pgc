@@ -165,6 +165,40 @@ pub(crate) fn call(name: &str, args: &[Typed], star: bool) -> Option<Typed> {
     }
 }
 
+/// Whether a built-in function is an aggregate, which makes one row of many.
+pub(crate) fn is_aggregate(name: &str) -> bool {
+    matches!(
+        name,
+        "count"
+            | "sum"
+            | "avg"
+            | "min"
+            | "max"
+            | "any_value"
+            | "mode"
+            | "bool_and"
+            | "bool_or"
+            | "every"
+            | "string_agg"
+            | "array_agg"
+            | "json_agg"
+            | "json_object_agg"
+            | "jsonb_agg"
+            | "jsonb_object_agg"
+            | "stddev"
+            | "stddev_pop"
+            | "stddev_samp"
+            | "variance"
+            | "var_pop"
+            | "var_samp"
+            | "percentile_cont"
+            | "percentile_disc"
+            | "bit_and"
+            | "bit_or"
+            | "bit_xor"
+    )
+}
+
 /// The columns of a built-in set-returning function in `FROM`, or `None`
 /// if pgc does not know it. A single column is named after the function.
 pub(crate) fn table(name: &str, args: &[Typed]) -> Option<Vec<(String, Typed)>> {

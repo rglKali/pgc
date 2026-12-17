@@ -153,7 +153,7 @@ fn walk_order_by(v: &mut impl Visitor, order_by: &[OrderBy]) {
     order_by.iter().for_each(|o| walk_expr(v, &o.expr));
 }
 
-fn walk_set_expr(v: &mut impl Visitor, body: &SetExpr) {
+pub fn walk_set_expr(v: &mut impl Visitor, body: &SetExpr) {
     match body {
         SetExpr::Select(select) => {
             v.select(select);

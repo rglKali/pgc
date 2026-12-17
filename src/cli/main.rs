@@ -12,7 +12,7 @@ use std::io::{self, Write};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
-use clap::{Args, Parser, Subcommand};
+use clap::{Args, CommandFactory, Parser, Subcommand};
 
 use config::{Config, Overrides};
 use report::Reporter;
@@ -45,9 +45,11 @@ The usual loop:
   pgc schema apply            run new migrations on the database
   pgc query go                write Go for the queries (or: pgc query py)
   pgc fmt && pgc lint         format the SQL files, and check them for mistakes
+  pgc check                   every offline check at once, for CI and hooks
 
 Settings come from flags, then environment variables, then pgc.toml (looked
-for in the current directory and those above it), then defaults:
+for in the current directory and those above it), then defaults. Each command
+takes only the flags it uses: --db only on those that connect.
 
   --schema       PGC_SCHEMA        [schema] path         default: db/schema.sql
   --migrations   PGC_MIGRATIONS    [schema] migrations   default: db/migrations
@@ -63,7 +65,9 @@ for in the current directory and those above it), then defaults:
 
 Output that commands produce, such as SQL, goes to standard output. Errors,
 warnings and progress go to standard error. The exit status is 0 on success
-and 1 on any error.";
+and 1 on any error. For programs, `pgc check`, `query check`, `lint` and
+`schema diff`, `gen`, `check`, `status` and `drift` take --format json: one
+JSON object on standard output, with every message in it.";
 
 const SCHEMA_LONG_ABOUT: &str = "\
 Manage the schema declaratively.
@@ -71,13 +75,13 @@ Manage the schema declaratively.
 The schema files describe the schema as it should be. The migrations are what
 gets a database there: replayed one after the other, they must make exactly the
 schema the files describe. `diff`, `gen` and `check` compare the two without a
-database. `apply` and `status` connect to one.";
+database. `apply`, `status`, `down`, `drift`, `dev` and `squash` connect to one.";
 
 const SCHEMA_AFTER_LONG_HELP: &str = "\
 Examples:
   pgc schema diff                  the SQL the migrations are missing
   pgc schema gen add_orders        write it to db/migrations/<time>_add_orders.up.sql
-  pgc schema apply --dry-run       what apply would do, without doing it
+  pgc schema apply --dry-run       the migrations apply would run (--sql: their SQL)
   pgc schema apply                 generate if needed, then run new migrations
   pgc schema down --discard        undo the newest migration and delete its files
   pgc schema squash                replace the migrations with one baseline
@@ -104,7 +108,15 @@ What a query returns:
   :exec      nothing                         Go: error            Python: None
   :execrows  the number of rows it changed   Go: (int64, error)   Python: int
 
-A query with one column returns that column's value rather than a row type.
+A query with one column returns that column's value rather than a row type,
+and needs no name for it. With more, each column needs a name: an expression
+such as `count(*) + 1` gets one with `as`.
+
+Some queries always return exactly one row: an aggregate without group by
+(`select count(*) from users`), a select without from, and an insert of one
+row with returning, unless on conflict can skip it. Their :one functions in
+Python return the row itself, not `Row | None`. Otherwise, a single column
+that may be NULL comes in a row type, so that None means \"no row\".
 
 Parameters are written @name, or $1, $2 and so on; not both in one query.
 
@@ -151,21 +163,76 @@ struct Global {
     /// The settings file. By default, pgc.toml in the current directory or the nearest one above.
     #[arg(long, global = true, value_name = "FILE", help_heading = "Settings")]
     config: Option<PathBuf>,
-    /// The schema: a SQL file, or a directory of them [default: db/schema.sql]
-    #[arg(long, global = true, value_name = "PATH", help_heading = "Settings")]
-    schema: Option<PathBuf>,
-    /// The directory of migrations [default: db/migrations]
-    #[arg(long, global = true, value_name = "DIR", help_heading = "Settings")]
-    migrations: Option<PathBuf>,
-    /// The database URL, such as postgres://user@localhost/app
-    #[arg(long = "db", global = true, value_name = "URL", help_heading = "Settings")]
-    database_url: Option<String>,
-    /// The directory of query files [default: db/queries]
-    #[arg(long, global = true, value_name = "DIR", help_heading = "Settings")]
-    queries: Option<PathBuf>,
     /// List every statement that was ignored, rather than how many.
     #[arg(short, long, global = true)]
     verbose: bool,
+}
+
+// Each setting is a flag only on the commands that use it, so that none is
+// accepted and then silently ignored.
+
+#[derive(Args)]
+struct SchemaSetting {
+    /// The schema: a SQL file, or a directory of them [default: db/schema.sql]
+    #[arg(long, value_name = "PATH", help_heading = "Settings")]
+    schema: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct MigrationsSetting {
+    /// The directory of migrations [default: db/migrations]
+    #[arg(long, value_name = "DIR", help_heading = "Settings")]
+    migrations: Option<PathBuf>,
+}
+
+#[derive(Args)]
+struct DbSetting {
+    /// The database URL, such as postgres://user@localhost/app [default: PGC_DATABASE_URL,
+    /// DATABASE_URL or [database] url in pgc.toml]
+    #[arg(long = "db", value_name = "URL", help_heading = "Settings")]
+    database_url: Option<String>,
+}
+
+#[derive(Args)]
+struct QueriesSetting {
+    /// The directory of query files [default: db/queries]
+    #[arg(long, value_name = "DIR", help_heading = "Settings")]
+    queries: Option<PathBuf>,
+}
+
+impl SchemaSetting {
+    fn set(&self, o: &mut Overrides) {
+        o.schema.clone_from(&self.schema);
+    }
+}
+impl MigrationsSetting {
+    fn set(&self, o: &mut Overrides) {
+        o.migrations.clone_from(&self.migrations);
+    }
+}
+impl DbSetting {
+    fn set(&self, o: &mut Overrides) {
+        o.database_url.clone_from(&self.database_url);
+    }
+}
+impl QueriesSetting {
+    fn set(&self, o: &mut Overrides) {
+        o.queries.clone_from(&self.queries);
+    }
+}
+
+#[derive(Args)]
+struct Output {
+    /// text for people, or json for programs: one object with `ok`, the
+    /// result and every message, with its file, line and column.
+    #[arg(long, value_enum, default_value = "text", value_name = "FORMAT")]
+    format: Format,
+}
+
+#[derive(Clone, Copy, PartialEq, clap::ValueEnum)]
+enum Format {
+    Text,
+    Json,
 }
 
 #[derive(Subcommand)]
@@ -175,7 +242,14 @@ enum Command {
 Set up a project in the current directory: a commented pgc.toml, an empty
 db/schema.sql, and the db/migrations/ and db/queries/ directories, or the
 paths the settings name instead. Existing files are kept.")]
-    Init,
+    Init {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
+    },
 
     /// Manage the schema: see, generate and apply migrations
     #[command(subcommand, long_about = SCHEMA_LONG_ABOUT, after_long_help = SCHEMA_AFTER_LONG_HELP)]
@@ -218,6 +292,10 @@ Examples:
   pgc fmt - < in.sql          format standard input to standard output"
     )]
     Fmt {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
         /// Files or directories to format, or - to format standard input to standard output
         /// [default: the schema and query directories]
         paths: Vec<PathBuf>,
@@ -261,6 +339,10 @@ Examples:
   pgc lint --explain null-comparison  why a rule matters"
     )]
     Lint {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
         /// Files or directories to check, or - for standard input
         /// [default: the schema and query directories]
         paths: Vec<PathBuf>,
@@ -271,11 +353,55 @@ Examples:
         #[arg(long, value_name = "RULES")]
         ignore: Vec<String>,
         /// List the rules.
-        #[arg(long, conflicts_with_all = ["paths", "fix", "explain"])]
+        #[arg(long, conflicts_with_all = ["paths", "fix", "explain", "format"])]
         rules: bool,
         /// Say what a rule finds, why it matters and what to do instead.
-        #[arg(long, value_name = "RULE")]
+        #[arg(long, value_name = "RULE", conflicts_with = "format")]
         explain: Option<String>,
+        #[command(flatten)]
+        output: Output,
+    },
+
+    /// Run every offline check, for CI, hooks and agents
+    #[command(
+        long_about = "\
+Run every check that needs no database, as one command for CI, pre-commit
+hooks and agents:
+
+  pgc schema check    the migrations make exactly the schema files
+  pgc query check     every query is valid against the schema
+  pgc lint            no findings in the schema and query files
+  pgc fmt --check     the schema and query files are formatted
+
+Steps for what the project does not have, such as queries, are skipped. All
+steps run, whatever fails; the exit status is 1 if any failed.",
+        after_long_help = "\
+Examples:
+  pgc check                   run every check
+  pgc check --format json     the same, as one JSON object"
+    )]
+    Check {
+        #[command(flatten)]
+        output: Output,
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
+    },
+
+    /// Print a shell completion script
+    #[command(long_about = "\
+Print a script that completes pgc's commands and options in a shell. Load it
+from the shell's startup file:
+
+  bash   echo 'eval \"$(pgc completions bash)\"' >> ~/.bashrc
+  zsh    echo 'eval \"$(pgc completions zsh)\"' >> ~/.zshrc
+  fish   pgc completions fish > ~/.config/fish/completions/pgc.fish")]
+    Completions {
+        /// The shell.
+        shell: clap_complete::Shell,
     },
 
     /// Print the syntax tree of SQL, for debugging pgc
@@ -298,7 +424,14 @@ again otherwise (views, indexes, constraints, triggers and policies). Changes
 that lose data, and changes that must be written by hand, come with warnings.
 A renamed column looks like a dropped column and a new one; the warning says
 how to make it a rename.")]
-    Diff,
+    Diff {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        output: Output,
+    },
 
     /// Write the SQL that the migrations are missing as a new migration
     #[command(long_about = "\
@@ -306,14 +439,21 @@ Write the SQL that the migrations are missing as a new migration: two files,
 db/migrations/<version>_<name>.up.sql, which makes the change, and
 <version>_<name>.down.sql, which undoes it for `pgc schema down`. The version
 is the UTC time, so migrations sort in the order they were made. Warnings,
-such as data that would be lost, are written into the files as comments.
-Review and edit both before the migration is applied: once a database has
+such as data that would be lost, are written into the files as comments, and
+the up file then starts with a `-- pgc:review` line, which must be deleted
+before anything applies it. Review and edit both before the migration is applied: once a database has
 run it, the up file must not change.
 
 Prints the path of the up file. Writes nothing when there are no changes.")]
     Gen {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
         /// A name for the file, such as add_orders. By default, made from the first change.
         name: Option<String>,
+        #[command(flatten)]
+        output: Output,
     },
 
     /// Run the migrations the database has not run, generating one first if needed
@@ -323,19 +463,38 @@ transaction. An up or down file whose first line is `-- pgc:no-transaction`
 runs outside one, for statements such as CREATE INDEX CONCURRENTLY.
 
 If the schema files have changes that no migration makes, a migration is
-generated first, as `pgc schema gen` would. If it comes with warnings, such as
-data that would be lost, apply stops there so that it can be reviewed; run
-apply again to go on.
+generated first, as `pgc schema gen` would: a convenience for development.
+With --no-generate, or when the CI environment variable is set, apply refuses
+instead, so that only migrations someone wrote or reviewed run in CI and
+production.
+
+A generated migration with warnings, such as data that would be lost, starts
+with a `-- pgc:review` line. Nothing applies it until a person has read the
+warnings, dealt with them, and deleted that line; `pgc schema check` fails
+on it too.
 
 The database records what it has run in the table pgc.migrations. apply
 refuses to run if a migration it has run was edited or removed since.")]
     Apply {
-        /// Print what would be generated and run, without writing or running anything.
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        db_setting: DbSetting,
+        /// List what would be generated and run, without writing or running anything.
         #[arg(long)]
         dry_run: bool,
+        /// With --dry-run, print the SQL of each migration instead of its name.
+        #[arg(long, requires = "dry_run")]
+        sql: bool,
         /// A name for a migration that has to be generated.
-        #[arg(long)]
+        #[arg(long, conflicts_with = "no_generate")]
         name: Option<String>,
+        /// Never generate a migration: refuse if the schema files have changes no migration makes.
+        /// The default when the CI environment variable is set.
+        #[arg(long)]
+        no_generate: bool,
     },
 
     /// Show the schema files, the migrations and the database, and what is left to do
@@ -343,7 +502,16 @@ refuses to run if a migration it has run was edited or removed since.")]
 Show the schema files, the migrations and the database, and what is left to
 do: changes that need a migration, and migrations that the database has not
 run. Without a database, only the files are compared.")]
-    Status,
+    Status {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        db_setting: DbSetting,
+        #[command(flatten)]
+        output: Output,
+    },
 
     /// Fail unless the migrations make exactly the schema the files describe
     #[command(long_about = "\
@@ -353,7 +521,14 @@ hooks. No database is needed. On failure, prints the missing SQL.
 
 Each down file is checked too: run after its up file, it must give back the
 schema from before it.")]
-    Check,
+    Check {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        output: Output,
+    },
 
     /// Find changes made to the database outside its migrations
     #[command(long_about = "\
@@ -376,12 +551,18 @@ The live schema is read with pg_dump --schema-only, from PostgreSQL's client
 tools; set PGC_PG_DUMP to use another pg_dump. Owners and privileges are not
 compared.")]
     Drift {
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        db_setting: DbSetting,
         /// Print the SQL that undoes the changes, instead of the changes.
         #[arg(long, conflicts_with = "accept")]
         revert: bool,
         /// Record the database's schema as it is, so that drift is counted from here.
         #[arg(long)]
         accept: bool,
+        #[command(flatten)]
+        output: Output,
     },
 
     /// Make a development database match the schema files, without migrations
@@ -397,6 +578,10 @@ column, stop it unless --force is given.
 
 The live schema is read with pg_dump --schema-only, as in `pgc schema drift`.")]
     Dev {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        db_setting: DbSetting,
         /// Print the SQL it would run, without running it.
         #[arg(long)]
         dry_run: bool,
@@ -422,6 +607,10 @@ Statements that are not part of the schema, such as inserts of seed data, are
 not in the baseline. They are listed, as warnings and at the end of the
 baseline, to add back the ones a new database needs.")]
     Squash {
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        db_setting: DbSetting,
         /// The last migration to squash: its version, or its file name. By default, the newest.
         #[arg(long, value_name = "VERSION")]
         through: Option<String>,
@@ -444,6 +633,10 @@ a migration that other databases have run.
 A down file that loses data, such as one that drops a table the up file
 created, carries warnings; down stops on them unless --force is given.")]
     Down {
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        #[command(flatten)]
+        db_setting: DbSetting,
         /// How many migrations to undo, newest first.
         #[arg(long, default_value_t = 1, value_name = "N")]
         steps: usize,
@@ -468,6 +661,8 @@ unnamed constraints and indexes.
 Other SQL files, or `pg_dump --schema-only` output, can be read instead of the
 schema files: give them as arguments.")]
     Show {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
         /// Files or directories to read instead of the schema files, or - for standard input.
         paths: Vec<PathBuf>,
         /// Print SQL that creates the schema, instead of a summary.
@@ -484,6 +679,8 @@ Write a template query to the query directory, in a file named after it
 (GetUser goes in get_user.sql), or add it to the end of --file. Replace its
 SQL, then run `pgc query check`.")]
     New {
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
         /// The query's name, such as GetUser. It names the generated function.
         name: String,
         /// What the query returns. See `pgc query --help`.
@@ -501,8 +698,16 @@ and result columns with their types, a ? marking those that can be NULL:
 
   GetUser :one(@email text) -> id int8, name text?
 
-Fails on any error, as `go` and `py` would: for CI and pre-commit hooks.")]
-    Check,
+Fails on any error, as `go` and `py` would: for CI and pre-commit hooks. Every
+query is checked, and every error reported.")]
+    Check {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
+        #[command(flatten)]
+        output: Output,
+    },
 
     /// Write Go for pgx/v5
     #[command(long_about = "\
@@ -518,6 +723,10 @@ interval and time are pgtype's; json and jsonb are []byte; arrays are slices.
 Values that can be NULL are pointers, except slices, []byte and pgtype values,
 which have a NULL of their own.")]
     Go {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
         /// The directory to write queries.go to [default: db]
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
@@ -538,6 +747,10 @@ arguments. Types: integers are int, numeric is decimal.Decimal, timestamps are
 datetime.datetime, uuid is uuid.UUID, json and jsonb are str (asyncpg's
 default), arrays are lists. Values that can be NULL are `T | None`.")]
     Py {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        queries_setting: QueriesSetting,
         /// The directory to write queries.py to [default: db]
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
@@ -568,16 +781,32 @@ fn main() -> ExitCode {
     let cli = Cli::parse();
     let mut reporter = Reporter::new();
     let global = cli.global;
-    let overrides = Overrides {
-        config: global.config,
-        schema: global.schema,
-        migrations: global.migrations,
-        database_url: global.database_url,
-        queries: global.queries,
-    };
+    let mut overrides = Overrides { config: global.config, ..Overrides::default() };
+    settings(&cli.command, &mut overrides);
     let verbose = global.verbose;
+    let format = match &cli.command {
+        Command::Lint { output, .. }
+        | Command::Check { output, .. }
+        | Command::Schema(
+            SchemaCommand::Diff { output, .. }
+            | SchemaCommand::Gen { output, .. }
+            | SchemaCommand::Status { output, .. }
+            | SchemaCommand::Check { output, .. }
+            | SchemaCommand::Drift { output, .. },
+        )
+        | Command::Query(QueryCommand::Check { output, .. }) => output.format,
+        _ => Format::Text,
+    };
+    if format == Format::Json {
+        reporter.use_json();
+    }
     let output = match cli.command {
-        Command::Parse { files } => {
+        Command::Completions { shell } => {
+            let mut out = Vec::new();
+            clap_complete::generate(shell, &mut Cli::command(), "pgc", &mut out);
+            Some(String::from_utf8_lossy(&out).into_owned())
+        }
+        Command::Parse { files, .. } => {
             each_file(&files, &mut reporter, |statements| format!("{statements:#?}\n"))
         }
         command => match Config::load(&overrides) {
@@ -586,38 +815,47 @@ fn main() -> ExitCode {
                 None
             }
             Ok(config) => match command {
-                Command::Init => schema::init(&config, &mut reporter),
+                Command::Init { .. } => schema::init(&config, &mut reporter),
                 Command::Schema(command) => match command {
-                    SchemaCommand::Diff => schema::diff(&config, verbose, &mut reporter),
-                    SchemaCommand::Gen { name } => {
+                    SchemaCommand::Diff { .. } => schema::diff(&config, verbose, &mut reporter),
+                    SchemaCommand::Gen { name, .. } => {
                         schema::generate(&config, name.as_deref(), verbose, &mut reporter)
                     }
-                    SchemaCommand::Apply { dry_run, name } => {
-                        schema::apply(&config, name.as_deref(), dry_run, verbose, &mut reporter)
+                    SchemaCommand::Apply { dry_run, sql, name, no_generate, .. } => {
+                        let in_ci =
+                            std::env::var("CI").is_ok_and(|v| !matches!(v.as_str(), "" | "0" | "false"));
+                        let options = schema::ApplyOptions {
+                            name: name.as_deref(),
+                            dry_run,
+                            sql,
+                            generate: !no_generate && !in_ci,
+                            verbose,
+                        };
+                        schema::apply(&config, &options, &mut reporter)
                     }
-                    SchemaCommand::Status => schema::status(&config, verbose, &mut reporter),
-                    SchemaCommand::Check => schema::check(&config, verbose, &mut reporter),
-                    SchemaCommand::Drift { revert, accept } => {
+                    SchemaCommand::Status { .. } => schema::status(&config, verbose, &mut reporter),
+                    SchemaCommand::Check { .. } => schema::check(&config, verbose, &mut reporter),
+                    SchemaCommand::Drift { revert, accept, .. } => {
                         schema::drift(&config, &schema::DriftOptions { revert, accept }, &mut reporter)
                     }
-                    SchemaCommand::Dev { dry_run, force } => {
+                    SchemaCommand::Dev { dry_run, force, .. } => {
                         let options = schema::DevOptions { dry_run, force, verbose };
                         schema::dev(&config, &options, &mut reporter)
                     }
-                    SchemaCommand::Squash { through, dry_run } => {
+                    SchemaCommand::Squash { through, dry_run, .. } => {
                         let options = schema::SquashOptions { through: through.as_deref(), dry_run };
                         schema::squash(&config, &options, &mut reporter)
                     }
-                    SchemaCommand::Down { steps, dry_run, discard, force } => {
+                    SchemaCommand::Down { steps, dry_run, discard, force, .. } => {
                         let options = schema::DownOptions { steps, dry_run, discard, force };
                         schema::down(&config, &options, &mut reporter)
                     }
-                    SchemaCommand::Show { paths, sql } => {
+                    SchemaCommand::Show { paths, sql, .. } => {
                         schema::show(&config, &paths, sql, verbose, &mut reporter)
                     }
                 },
                 Command::Query(command) => match command {
-                    QueryCommand::New { name, kind, file } => {
+                    QueryCommand::New { name, kind, file, .. } => {
                         use query::QueryKind;
                         let kind = match kind {
                             NewKind::One => QueryKind::One,
@@ -627,13 +865,13 @@ fn main() -> ExitCode {
                         };
                         query::new(&config, &name, kind, file, &mut reporter)
                     }
-                    QueryCommand::Check => query::check(&config, verbose, &mut reporter),
-                    QueryCommand::Go { out, package } => {
+                    QueryCommand::Check { .. } => query::check(&config, verbose, &mut reporter),
+                    QueryCommand::Go { out, package, .. } => {
                         query::go(&config, out, package, verbose, &mut reporter)
                     }
-                    QueryCommand::Py { out } => query::py(&config, out, verbose, &mut reporter),
+                    QueryCommand::Py { out, .. } => query::py(&config, out, verbose, &mut reporter),
                 },
-                Command::Fmt { paths, check, width, keywords } => {
+                Command::Fmt { paths, check, width, keywords, .. } => {
                     let mut options = config.format.clone();
                     if let Some(width) = width {
                         options.width = width;
@@ -645,20 +883,130 @@ fn main() -> ExitCode {
                     }
                     tidy::fmt(&config, &paths, check, &options, &mut reporter)
                 }
+                Command::Check { .. } => check_all(&config, verbose, &mut reporter),
                 Command::Lint { rules: true, .. } => Some(tidy::rules()),
                 Command::Lint { explain: Some(rule), .. } => tidy::explain(&rule, &mut reporter),
                 Command::Lint { paths, fix, ignore, .. } => {
                     tidy::lint(&config, &paths, fix, &ignore, &mut reporter)
                 }
-                Command::Parse { .. } => unreachable!(),
+                Command::Parse { .. } | Command::Completions { .. } => unreachable!(),
             },
         },
     };
+    // In JSON, the result is in the object.
+    let output = if reporter.is_json() { reporter.finish_json() } else { output };
     if let Some(output) = output {
         // A closed pipe, as in `pgc fmt x.sql | head`, is not worth reporting.
         let _ = io::stdout().write_all(output.as_bytes());
     }
     if reporter.failed() { ExitCode::FAILURE } else { ExitCode::SUCCESS }
+}
+
+/// `pgc check`: each offline check, all of them whatever fails.
+fn check_all(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
+    let has_queries = std::fs::read_dir(&config.queries).is_ok_and(|mut entries| entries.next().is_some());
+    let steps: [(&str, bool); 4] =
+        [("schema", config.schema.exists()), ("queries", has_queries), ("lint", true), ("format", true)];
+    let mut results = serde_json::Map::new();
+    let mut failed_steps = Vec::new();
+    for (step, present) in steps {
+        if !present {
+            results.insert(step.into(), serde_json::Value::Null);
+            continue;
+        }
+        let before = reporter.take_failed();
+        match step {
+            "schema" => {
+                // On failure, the SQL that no migration makes.
+                if let Some(sql) = schema::check(config, verbose, reporter)
+                    && !sql.is_empty()
+                    && !reporter.is_json()
+                {
+                    reporter.info(sql.trim_end());
+                }
+            }
+            "queries" => {
+                query::check(config, verbose, reporter);
+            }
+            "lint" => {
+                tidy::lint(config, &[], false, &[], reporter);
+            }
+            _ => {
+                if let Some(changed) = tidy::fmt(config, &[], true, &config.format, reporter)
+                    && !changed.is_empty()
+                {
+                    reporter.info(&format!("  {}", changed.trim_end().replace('\n', "\n  ")));
+                }
+            }
+        }
+        let failed = reporter.take_failed();
+        reporter.restore_failed(before || failed);
+        results.insert(step.into(), (!failed).into());
+        if failed {
+            failed_steps.push(step);
+        }
+    }
+    reporter.set("checks", results);
+    let ran: Vec<&str> = steps.iter().filter(|(_, present)| *present).map(|(step, _)| *step).collect();
+    if failed_steps.is_empty() {
+        reporter.info(&format!("ok: {}", ran.join(", ")));
+    } else {
+        reporter.error(&format!("failed: {}", failed_steps.join(", ")));
+    }
+    Some(String::new())
+}
+
+/// The settings given as flags, which only the commands that use them take.
+fn settings(command: &Command, o: &mut Overrides) {
+    match command {
+        Command::Init { schema_setting, migrations_setting, queries_setting } => {
+            schema_setting.set(o);
+            migrations_setting.set(o);
+            queries_setting.set(o);
+        }
+        Command::Fmt { schema_setting, queries_setting, .. }
+        | Command::Lint { schema_setting, queries_setting, .. }
+        | Command::Query(
+            QueryCommand::Check { schema_setting, queries_setting, .. }
+            | QueryCommand::Go { schema_setting, queries_setting, .. }
+            | QueryCommand::Py { schema_setting, queries_setting, .. },
+        ) => {
+            schema_setting.set(o);
+            queries_setting.set(o);
+        }
+        Command::Query(QueryCommand::New { queries_setting, .. }) => queries_setting.set(o),
+        Command::Check { schema_setting, migrations_setting, queries_setting, .. } => {
+            schema_setting.set(o);
+            migrations_setting.set(o);
+            queries_setting.set(o);
+        }
+        Command::Schema(command) => match command {
+            SchemaCommand::Diff { schema_setting, migrations_setting, .. }
+            | SchemaCommand::Gen { schema_setting, migrations_setting, .. }
+            | SchemaCommand::Check { schema_setting, migrations_setting, .. } => {
+                schema_setting.set(o);
+                migrations_setting.set(o);
+            }
+            SchemaCommand::Apply { schema_setting, migrations_setting, db_setting, .. }
+            | SchemaCommand::Status { schema_setting, migrations_setting, db_setting, .. } => {
+                schema_setting.set(o);
+                migrations_setting.set(o);
+                db_setting.set(o);
+            }
+            SchemaCommand::Drift { migrations_setting, db_setting, .. }
+            | SchemaCommand::Squash { migrations_setting, db_setting, .. }
+            | SchemaCommand::Down { migrations_setting, db_setting, .. } => {
+                migrations_setting.set(o);
+                db_setting.set(o);
+            }
+            SchemaCommand::Dev { schema_setting, db_setting, .. } => {
+                schema_setting.set(o);
+                db_setting.set(o);
+            }
+            SchemaCommand::Show { schema_setting, .. } => schema_setting.set(o),
+        },
+        Command::Parse { .. } | Command::Completions { .. } => {}
+    }
 }
 
 /// Parses each file and joins the output of `print` for each. Stops at the

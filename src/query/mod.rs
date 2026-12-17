@@ -29,7 +29,7 @@
 mod functions;
 mod types;
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashSet};
 
 pub use types::Type;
 
@@ -68,11 +68,18 @@ pub struct Param {
     pub nullable: bool,
 }
 
+/// The name PostgreSQL gives a column it cannot name after an expression.
+pub const UNNAMED: &str = "?column?";
+
 #[derive(Debug, Clone, PartialEq)]
 pub struct Analysis {
     pub params: Vec<Param>,
     /// Empty for statements that return no rows.
     pub columns: Vec<Column>,
+    /// The statement always returns exactly one row: an aggregate without
+    /// `GROUP BY`, a `SELECT` without `FROM`, or an `INSERT` of one row
+    /// that no conflict can skip.
+    pub one_row: bool,
 }
 
 /// Why a query could not be analysed, and where in it.
@@ -129,7 +136,83 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Analysis, Err
             ..column
         })
         .collect();
-    Ok(Analysis { params, columns })
+    Ok(Analysis { params, columns, one_row: one_row(statement) })
+}
+
+fn one_row(statement: &Statement) -> bool {
+    match &statement.kind {
+        StatementKind::Query(query) => query_one_row(query),
+        StatementKind::Insert(insert) => {
+            let one_source = match &insert.source {
+                crate::ast::InsertSource::DefaultValues => true,
+                crate::ast::InsertSource::Query(query) => {
+                    matches!(&query.body, SetExpr::Values(rows) if rows.len() == 1)
+                        && query.limit.is_none()
+                        && query.offset.is_none()
+                }
+            };
+            // DO NOTHING, and DO UPDATE ... WHERE, can skip the row.
+            let kept = match &insert.on_conflict {
+                None => true,
+                Some(on_conflict) => {
+                    matches!(on_conflict.action, crate::ast::ConflictAction::DoUpdate { filter: None, .. })
+                }
+            };
+            one_source && kept && insert.returning.is_some()
+        }
+        _ => false,
+    }
+}
+
+fn query_one_row(query: &Query) -> bool {
+    if query.limit.is_some() || query.offset.is_some() {
+        return false;
+    }
+    match &query.body {
+        SetExpr::Values(rows) => rows.len() == 1,
+        SetExpr::Query(inner) => query_one_row(inner),
+        SetExpr::Select(select) => {
+            if select.group_by.is_some() || select.having.is_some() {
+                return false;
+            }
+            if select.from.is_empty() {
+                return select.filter.is_none();
+            }
+            select.items.iter().any(|item| has_aggregate(&item.expr))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression calls an aggregate of its own query's rows: not a
+/// window function, and not in a subquery.
+fn has_aggregate(expr: &Expr) -> bool {
+    use crate::ast::visit::{Visitor, walk_expr};
+    /// The aggregate calls, as addresses, and those inside subqueries.
+    #[derive(Default)]
+    struct Find {
+        aggregates: HashSet<*const Expr>,
+        nested: HashSet<*const Expr>,
+    }
+    impl Visitor for Find {
+        fn expr(&mut self, expr: &Expr) {
+            if let ExprKind::Function(call) = &expr.kind
+                && call.over.is_none()
+                && call.name.0.len() == 1
+                && functions::is_aggregate(&call.name.name().to_lowercase())
+            {
+                self.aggregates.insert(expr);
+            }
+        }
+        fn query(&mut self, query: &Query) {
+            let mut inner = Find::default();
+            crate::ast::visit::walk_set_expr(&mut inner, &query.body);
+            self.nested.extend(inner.aggregates);
+        }
+    }
+    let mut find = Find::default();
+    walk_expr(&mut find, expr);
+    find.aggregates.difference(&find.nested).next().is_some()
 }
 
 /// A table, view, subquery or function in `FROM`, with its columns.
@@ -472,15 +555,18 @@ impl<'a> Analyzer<'a> {
                 _ => {
                     let hint = hints.get(columns.len());
                     let typed = self.expr(&item.expr, hint)?;
-                    let name = match &item.alias {
-                        Some(alias) => alias.name.clone(),
-                        None => figure_colname(&item.expr)
-                            .map_or_else(|| "?column?".to_string(), |(name, _)| name),
-                    };
-                    let (name, nullable) = match (name.strip_suffix('!'), name.strip_suffix('?')) {
-                        (Some(name), _) => (name.to_string(), false),
-                        (_, Some(name)) => (name.to_string(), true),
-                        _ => (name, typed.nullable),
+                    // `!` or `?` at the end of an alias says whether the
+                    // column may be NULL; PostgreSQL's own `?column?` does not.
+                    let (name, nullable) = match &item.alias {
+                        Some(alias) => match (alias.name.strip_suffix('!'), alias.name.strip_suffix('?')) {
+                            (Some(name), _) => (name.to_string(), false),
+                            (_, Some(name)) => (name.to_string(), true),
+                            _ => (alias.name.clone(), typed.nullable),
+                        },
+                        None => (
+                            figure_colname(&item.expr).map_or_else(|| UNNAMED.to_string(), |(name, _)| name),
+                            typed.nullable,
+                        ),
                     };
                     columns.push(Column { name, ty: typed.ty, nullable });
                 }
@@ -515,7 +601,14 @@ impl<'a> Analyzer<'a> {
             Some(found) => {
                 Ok(Hint { ty: found.ty.clone(), name: Some(found.name.clone()), nullable: found.nullable })
             }
-            None => error(format!("column {column} of {} does not exist", relation.name), span),
+            None => error(
+                format!(
+                    "column {column} of {} does not exist{}",
+                    relation.name,
+                    crate::suggest::hint(column, relation.columns.iter().map(|c| c.name.as_str()))
+                ),
+                span,
+            ),
         }
     }
 
@@ -812,7 +905,8 @@ impl<'a> Analyzer<'a> {
             }
             return Ok(Relation { name: object.to_string(), table: Some(qualified), columns });
         }
-        error(format!("relation {name} does not exist"), span)
+        let names = found.tables.keys().chain(found.views.keys()).map(String::as_str);
+        error(format!("relation {name} does not exist{}", crate::suggest::hint(object, names)), span)
     }
 
     fn find_relation(&self, name: &ObjectName) -> Option<&Relation> {
@@ -830,7 +924,7 @@ impl<'a> Analyzer<'a> {
             TableFunctionCall::Call(call) => call,
             TableFunctionCall::Expr(expr) => {
                 let typed = self.expr(expr, None)?;
-                let name = figure_colname(expr).map_or_else(|| "?column?".to_string(), |(name, _)| name);
+                let name = figure_colname(expr).map_or_else(|| UNNAMED.to_string(), |(name, _)| name);
                 return Ok((name.clone(), vec![Column { name, ty: typed.ty, nullable: typed.nullable }]));
             }
         };
@@ -957,7 +1051,16 @@ impl<'a> Analyzer<'a> {
                     };
                     return Ok(Typed { ty, nullable: false });
                 }
-                error(format!("column {column} does not exist"), span)
+                let in_scope: Vec<&str> = self
+                    .scopes
+                    .iter()
+                    .flat_map(|scope| scope.relations.iter())
+                    .flat_map(|r| r.columns.iter().map(|c| c.name.as_str()))
+                    .collect();
+                error(
+                    format!("column {column} does not exist{}", crate::suggest::hint(column, in_scope)),
+                    span,
+                )
             }
             [.., column] => {
                 let relation_name = ObjectName(name.0[..name.0.len() - 1].to_vec());
@@ -968,7 +1071,16 @@ impl<'a> Analyzer<'a> {
                     Some(found) => Ok(typed(found)),
                     None => match system_column(column).filter(|_| relation.table.is_some()) {
                         Some(ty) => Ok(Typed { ty, nullable: false }),
-                        None => error(format!("column {column} of {relation_name} does not exist"), span),
+                        None => error(
+                            format!(
+                                "column {column} of {relation_name} does not exist{}",
+                                crate::suggest::hint(
+                                    column,
+                                    relation.columns.iter().map(|c| c.name.as_str())
+                                )
+                            ),
+                            span,
+                        ),
                     },
                 }
             }

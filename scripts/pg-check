@@ -39,6 +39,8 @@ check() {
         cd "$work" || exit 1
         export PGC_DATABASE_URL="host=$TMP/sock user=pgc dbname=a"
         "$PGC" schema gen change >/dev/null 2>gen.err || { echo "gen failed"; cat gen.err; exit 1; }
+        # The check reviews the migration: by comparing what it makes.
+        sed -i.bak '/^-- pgc:review/d' db/migrations/*.up.sql && rm -f db/migrations/*.bak
         "$PGC" schema check >/dev/null 2>check.err || { echo "one gen is not enough"; cat check.err; exit 1; }
         "$PGC" schema apply >/dev/null 2>apply.err || { echo "apply failed"; cat apply.err; exit 1; }
         "$PGC" schema drift >drift.out 2>drift.err || { echo "drift right after apply"; cat drift.err drift.out; exit 1; }

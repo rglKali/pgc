@@ -184,3 +184,32 @@ fn errors_say_what_to_do() {
     assert!(error("SELECT mystery(id) FROM users").contains("does not know the result type of mystery()"));
     assert!(error("SELECT * FROM nothing").contains("relation nothing does not exist"));
 }
+
+#[test]
+fn only_aliases_override_nullability() {
+    // PostgreSQL names this column ?column?; its `?` is not an override.
+    assert_eq!(columns("SELECT 1"), ["?column? int4"]);
+    assert_eq!(columns("SELECT name AS \"name!\" FROM users"), ["name text"]);
+    assert_eq!(columns("SELECT id AS \"id?\" FROM users"), ["id int8?"]);
+}
+
+#[test]
+fn queries_that_always_return_one_row() {
+    let one = |sql: &str| analysis(sql).one_row;
+    assert!(one("SELECT count(*) FROM users WHERE name = $1"));
+    assert!(one("SELECT max(total), min(total) FROM orders"));
+    assert!(one("SELECT now()"));
+    assert!(one("INSERT INTO users (email) VALUES ($1) RETURNING id"));
+    assert!(one(
+        "INSERT INTO users (email) VALUES ($1) ON CONFLICT (email) DO UPDATE SET name = 'x' RETURNING id"
+    ));
+    assert!(!one("SELECT 1 WHERE $1::bool"));
+    assert!(!one("SELECT count(*) FROM users GROUP BY status"));
+    assert!(!one("SELECT count(*) FROM users LIMIT 1 OFFSET 1"));
+    assert!(!one("SELECT id FROM users WHERE id = $1"));
+    assert!(!one("SELECT id, (SELECT count(*) FROM orders) FROM users"));
+    assert!(!one("SELECT count(*) OVER () FROM users"));
+    assert!(!one("INSERT INTO users (email) VALUES ($1) ON CONFLICT DO NOTHING RETURNING id"));
+    assert!(!one("INSERT INTO users (email) SELECT email FROM users RETURNING id"));
+    assert!(!one("UPDATE users SET name = 'x' WHERE id = $1 RETURNING id"));
+}

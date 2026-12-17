@@ -191,7 +191,7 @@ pub fn generate(package: &str, queries: &[(&Query, &Analysis)]) -> Result<String
         };
 
         let mut doc = query.doc.clone();
-        if query.kind == Kind::One {
+        if query.kind == Kind::One && !analysis.one_row {
             if doc.is_empty() {
                 doc.push(format!("{name} returns pgx.ErrNoRows when there is no row."));
             } else {

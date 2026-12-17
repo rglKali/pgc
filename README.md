@@ -30,6 +30,7 @@ pgc schema gen            # write it as a migration to review
 pgc schema apply          # run new migrations (needs --db or PGC_DATABASE_URL)
 pgc query go              # Go for the queries (or: pgc query py)
 pgc fmt && pgc lint       # format the SQL files, and check them
+pgc check                 # every offline check, for CI and hooks
 ```
 
 Every command and option is explained in `pgc --help` and `pgc <command> --help`.
@@ -75,8 +76,13 @@ after the other, they must make exactly the schema the files describe.
 | `pgc schema dev` | Makes a development database match the schema, without migrations | yes, and `pg_dump` |
 
 Generated migrations are plain SQL in your configured style. Changes that lose data, and changes pgc
-cannot do safely by itself, come with warnings in the file and on the terminal. `apply` stops for a
-review when there are any.
+cannot do safely by itself, come with warnings in the file and on the terminal, and the file starts
+with a `-- pgc:review` line. Nothing applies it, and `pgc schema check` fails, until a person has read
+the warnings and deleted that line.
+
+`apply` generates a migration first when the schema has changes no migration makes, which is handy
+while developing. With `--no-generate`, or when `CI` is set, it refuses instead: only migrations that
+were written, reviewed and committed run in CI and production.
 
 Each migration runs in a transaction, unless its first line is `-- pgc:no-transaction`. The database
 records what it has run in `pgc.migrations`, with a checksum: an applied migration must not change.
@@ -114,7 +120,7 @@ It refuses a database that has run migrations, so point it at one of its own:
 
 ```sh
 createdb app_dev
-pgc --db postgres:///app_dev schema dev            # or --dry-run to see the SQL
+pgc schema dev --db postgres:///app_dev            # or --dry-run to see the SQL
 ```
 
 Changes that lose data stop it unless `--force` is given.
@@ -134,7 +140,8 @@ insert into users (email, name) values (@email, @name) returning id;
 
 `:one`, `:many`, `:exec` and `:execrows` say what a query returns. Parameters are `@name` (or `$1`).
 Types come from the schema: `email = @email` makes `@email` the type of `users.email`. Columns
-that can be NULL become pointers in Go and `| None` in Python.
+that can be NULL become pointers in Go and `| None` in Python. A `:one` query that always returns a
+row, such as `select count(*) ...` or `insert ... returning`, returns it without `| None`.
 
 ```go
 // pgc query go
@@ -171,16 +178,27 @@ async def get_user(conn: Connection, *, email: str) -> GetUserRow | None: ...
 | Queries | `null-comparison`, `not-in-subquery`, `limit-without-order` |
 | Aliases and names | `implicit-alias`, `unused-alias`, `needless-quotes`, `quoted-name` |
 | Types ([Don't Do This](https://wiki.postgresql.org/wiki/Don't_Do_This)) | `prefer-timestamptz`, `prefer-text`, `prefer-jsonb`, `prefer-identity`, `prefer-bigint-key`, `no-money` |
-| Schema | `primary-key`, `foreign-key-index` |
+| Schema | `primary-key`, `foreign-key-index`, `foreign-key-type` |
 
 Silence a finding with `-- noqa` or `-- noqa: rule` on its line, or a rule with `[lint] ignore` in
 `pgc.toml`.
 
+## CI, hooks and agents
+
+`pgc check` runs `schema check`, `query check`, `lint` and `fmt --check`, all of them whatever fails,
+and exits with 1 if any failed. It needs no database.
+
+`--format json` prints one JSON object instead of text: `ok`, the result, and every error and
+warning with its file, line and column. `pgc check`, `schema diff`, `gen`, `check`, `status` and
+`drift`, `query check` and `lint` take it.
+
+`pgc completions bash|zsh|fish` prints a completion script for the shell.
+
 ## Settings
 
 Settings come from flags, then `PGC_*` environment variables, then `pgc.toml` (found in the current
-directory or above), then defaults. `pgc init` writes a commented `pgc.toml`, and `pgc --help` lists
-every setting. The database URL is best given as `PGC_DATABASE_URL` or `DATABASE_URL`, to keep
+directory or above), then defaults. Each command takes only the flags it uses, such as `--db` on
+the commands that connect. `pgc init` writes a commented `pgc.toml`. The database URL is best given as `PGC_DATABASE_URL` or `DATABASE_URL`, to keep
 passwords out of the file.
 
 ## Limits

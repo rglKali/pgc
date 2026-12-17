@@ -21,6 +21,11 @@ pub const NO_TRANSACTION: &str = "-- pgc:no-transaction";
 /// to stand for every migration up to its version.
 pub const BASELINE: &str = "-- pgc:baseline";
 
+/// A line that `pgc schema gen` writes into a migration with warnings, such
+/// as one that drops a column. Nothing applies the migration until a person
+/// has read it and deleted the line.
+pub const REVIEW: &str = "-- pgc:review";
+
 pub struct Migration {
     pub version: String,
     pub name: String,
@@ -31,6 +36,8 @@ pub struct Migration {
     /// Stands for every migration up to its version, which databases may
     /// have run instead of it.
     pub baseline: bool,
+    /// Has a `-- pgc:review` line: waits for a person to read its warnings.
+    pub review: bool,
 }
 
 pub struct Down {
@@ -125,6 +132,7 @@ pub fn list(dir: &Path) -> Result<Vec<Migration>, String> {
             name: name.to_string(),
             path,
             baseline: source.text.starts_with(BASELINE),
+            review: source.text.lines().any(|line| line.starts_with(REVIEW)),
             source,
             down: None,
         });

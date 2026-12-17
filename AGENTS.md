@@ -97,42 +97,26 @@ schema/live.rs`). Drift compares two dumps (the one recorded in `pgc.snapshots` 
 files with that while the dump is unchanged. `PG_CHECK_FALLBACK=1 scripts/pg-check` shows how far the
 comparison without a record (dump against the replayed migrations) is from exact.
 
+### Next
+
+- **Grants**: `grant` and `revoke` are parsed but ignored, while policies are modelled. Model the
+  privileges on schemas, tables, columns, sequences, functions and types, `PUBLIC` and `with grant
+  option`, and diff them. Then drift compares privileges too (drop `--no-privileges` from the
+  pg_dump call). `alter default privileges` and owners stay out.
+
 ### From an outside DX review (pgc 0.1.0)
 
-An agent used pgc end to end on a real project and broke it on purpose. What we take from it, most
-important first:
+Done: the codegen bugs (`?column?`, `int | None | None`, `:one` queries that always return a row),
+the `-- pgc:review` gate, `apply --no-generate` and `CI`, settings flags only where they are used,
+`status` with edited migrations, `--format json`, `pgc check`, the `foreign-key-type` rule, the
+placeholder doc warning, `apply --dry-run --sql`, completions and "did you mean".
 
-- **Bugs in query codegen.**
-  - A column without an alias is named `?column?` by PostgreSQL, and its trailing `?` is read as the
-    "may be NULL" override: `select 1` gives a column `?column` that may be NULL. Name such columns
-    `column` (or require an alias), and only read `!`/`?` from aliases the user wrote.
-  - Python writes `int | None | None` for a `:one` query whose single column may be NULL.
-  - `:one` cannot tell "no row" from "a NULL value", and always returns an optional. Infer the
-    queries that always return exactly one row (an aggregate without `group by`, `insert ... returning`
-    without `on conflict do nothing` or a `where`) and return a plain value for them.
-- **The review gate on data loss.** `apply` stops when a generated migration has warnings, but running
-  it again goes through, which is the natural retry for an agent. Write a `-- pgc:review` line into
-  such files, and refuse to apply until a person deletes it.
-- **`apply` generating migrations** is handy locally, but in CI or production a migration nobody
-  reviewed could run. Add `--no-generate`, and do not generate when `CI` is set.
-- **Settings flags on commands that ignore them.** `--db` is global, so `pgc schema diff --db ...`
-  looks as if it compared with the database. Show and accept each setting only on the commands that
-  use it.
-- **`status` with an edited migration** prints only the error. Show the whole status and mark the file.
-- **Output for programs.** `--format json` for `query check`, `lint`, `schema status`, `schema drift` and
-  the warnings of `diff`/`gen`. Report every error in one run (query check stops at the first).
-- **`pgc check`**: one command for CI, hooks and agents: `schema check`, `query check`, `lint` and
-  `fmt --check`.
-- **Lint rules**: a foreign key whose column type differs from the key it references (`int` pointing
-  at `bigint`); the placeholder doc comment that `pgc query new` writes, left unchanged.
-- **Shorter output**: `apply --dry-run` lists the pending migrations; `--sql` prints their text.
-- **Grants**: `grant`/`revoke` are ignored today, while policies are modelled.
-- **Smaller**: shell completions (`pgc completions zsh`), "did you mean" for misspelled names,
-  `--unsafe-fixes` for lint fixes that are only safe for tables no migration has created yet (such
-  as `timestamp` to `timestamptz`).
-
-Not taken: a `:onerequired` return kind (inference covers it), and `pgc schema rehash` (`down
---discard` covers editing an applied migration in development).
+Not taken:
+- a `:onerequired` return kind: inferring the queries that always return a row covers it;
+- `pgc schema rehash`: `down --discard` covers editing an applied migration in development;
+- `--unsafe-fixes` for type rules such as `timestamp` to `timestamptz`: such a change is not a fix
+  but a change of meaning (Python gets aware datetimes instead of naive ones), and the migration it
+  leads to already warns and waits for a review. A person makes it, with the rule's explanation.
 
 ### Later
 

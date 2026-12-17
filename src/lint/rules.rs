@@ -121,6 +121,15 @@ Add a primary key, an identity column if nothing else is unique.",
         fixable: false,
     },
     Rule {
+        name: "foreign-key-type",
+        summary: "a foreign key whose column type differs from the key it references",
+        explanation: "A foreign key column of another type than the key it references works only while \
+the values fit both: an integer column that references a bigint key fails once the keys pass 2^31. \
+Comparing the two needs a cast, which can keep the index of either from being used in joins. Give the \
+column the type of the key it references.",
+        fixable: false,
+    },
+    Rule {
         name: "foreign-key-index",
         summary: "a foreign key whose columns no index starts with",
         explanation: "PostgreSQL indexes the referenced key, but not the referencing columns. Without an \
@@ -153,7 +162,7 @@ struct Linter<'a> {
     found: Vec<Diagnostic>,
 }
 
-impl Linter<'_> {
+impl<'a> Linter<'a> {
     fn report(&mut self, rule: &'static str, message: impl Into<String>, span: Span, fix: Vec<Edit>) {
         self.found.push(Diagnostic { rule, message: message.into(), span, fix });
     }
@@ -341,9 +350,10 @@ impl Linter<'_> {
                             self.column_foreign_key(&table.name, column);
                         }
                         TableElement::Constraint(constraint) => {
-                            if let TableConstraintKind::ForeignKey { columns, .. } = &constraint.kind {
+                            if let TableConstraintKind::ForeignKey { columns, target, .. } = &constraint.kind
+                            {
                                 let span = constraint.name.as_ref().map_or(columns[0].span, |n| n.span);
-                                self.foreign_key(&table.name, columns, span);
+                                self.foreign_key(&table.name, columns, target, span);
                             }
                         }
                         TableElement::Like { .. } => {}
@@ -359,9 +369,10 @@ impl Linter<'_> {
                             self.column_foreign_key(&alter.name, column);
                         }
                         AlterTableAction::AddConstraint(constraint) => {
-                            if let TableConstraintKind::ForeignKey { columns, .. } = &constraint.kind {
+                            if let TableConstraintKind::ForeignKey { columns, target, .. } = &constraint.kind
+                            {
                                 let span = constraint.name.as_ref().map_or(columns[0].span, |n| n.span);
-                                self.foreign_key(&alter.name, columns, span);
+                                self.foreign_key(&alter.name, columns, target, span);
                             }
                         }
                         _ => {}
@@ -432,11 +443,12 @@ impl Linter<'_> {
         }
     }
 
-    fn table(&self, name: &ObjectName) -> Option<&crate::schema::Table> {
+    fn table(&self, name: &ObjectName) -> Option<&'a crate::schema::Table> {
+        let catalog: &'a Catalog = self.catalog;
         let parts: Vec<&str> = name.0.iter().map(|i| i.name.as_str()).collect();
         match parts[..] {
-            [table] => self.catalog.table("public", table),
-            [schema, table] => self.catalog.table(schema, table),
+            [table] => catalog.table("public", table),
+            [schema, table] => catalog.table(schema, table),
             _ => None,
         }
     }
@@ -466,14 +478,15 @@ impl Linter<'_> {
 
     fn column_foreign_key(&mut self, table: &ObjectName, column: &ColumnDef) {
         for constraint in &column.constraints {
-            if let ColumnConstraintKind::References(_) = constraint.kind {
-                self.foreign_key(table, std::slice::from_ref(&column.name), column.name.span);
+            if let ColumnConstraintKind::References(target) = &constraint.kind {
+                self.foreign_key(table, std::slice::from_ref(&column.name), target, column.name.span);
             }
         }
     }
 
-    fn foreign_key(&mut self, table: &ObjectName, columns: &[Ident], span: Span) {
+    fn foreign_key(&mut self, table: &ObjectName, columns: &[Ident], target: &ForeignKeyTarget, span: Span) {
         let Some(found) = self.table(table) else { return };
+        self.foreign_key_type(found, columns, target, span);
         let wanted: HashSet<&str> = columns.iter().map(|c| c.name.as_str()).collect();
         let starts_with = |first: Vec<&str>| {
             first.len() >= wanted.len()
@@ -512,6 +525,69 @@ impl Linter<'_> {
             self.report("foreign-key-index", message, span, vec![]);
         }
     }
+}
+
+impl<'a> Linter<'a> {
+    fn foreign_key_type(
+        &mut self,
+        table: &'a crate::schema::Table,
+        columns: &[Ident],
+        target: &ForeignKeyTarget,
+        span: Span,
+    ) {
+        // An unqualified name is looked for in the referencing table's schema first.
+        let referenced = match &target.table.0[..] {
+            [name] => {
+                let catalog: &'a Catalog = self.catalog;
+                catalog.table(&table.name.schema, &name.name).or_else(|| self.table(&target.table))
+            }
+            _ => self.table(&target.table),
+        };
+        let Some(referenced) = referenced else { return };
+        let key: Vec<String> = if target.columns.is_empty() {
+            referenced
+                .constraints
+                .iter()
+                .find_map(|c| match &c.kind {
+                    TableConstraintKind::PrimaryKey {
+                        key: ConstraintKey::Columns { columns, .. }, ..
+                    } => Some(columns.iter().map(|c| c.name.clone()).collect()),
+                    _ => None,
+                })
+                .unwrap_or_default()
+        } else {
+            target.columns.iter().map(|c| c.name.clone()).collect()
+        };
+        for (column, key) in columns.iter().zip(&key) {
+            let (Some(from), Some(to)) = (table.column(&column.name), referenced.column(key)) else {
+                continue;
+            };
+            if from.data_type != to.data_type {
+                let message = format!(
+                    "{} is {}, but {}.{}, which it references, is {}: give it the same type",
+                    column.name,
+                    type_name(&from.data_type),
+                    referenced.name.name,
+                    key,
+                    type_name(&to.data_type)
+                );
+                self.report(
+                    "foreign-key-type",
+                    message,
+                    if columns.len() == 1 { span } else { column.span },
+                    vec![],
+                );
+            }
+        }
+    }
+}
+
+/// A type as people write it: `integer` rather than `pg_catalog.int4`.
+fn type_name(data_type: &crate::ast::DataType) -> String {
+    let text = data_type.to_string();
+    let text = text.strip_prefix("pg_catalog.").unwrap_or(&text);
+    // Keywords and built-in names; a quoted name keeps its case.
+    if text.contains('"') { text.to_string() } else { text.to_lowercase() }
 }
 
 /// A name that needs no quotes: lower case letters, digits, `_` and `$`.

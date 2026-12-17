@@ -97,6 +97,7 @@ fn pgc_in(dir: &std::path::Path, args: &[&str]) -> Output {
         .args(args)
         .current_dir(dir)
         .env_remove("NO_COLOR")
+        .env_remove("CI")
         .output()
         .unwrap()
 }
@@ -152,6 +153,27 @@ fn query_go_and_py_write_code() {
     assert!(py.contains("    mood: Mood | None\n"), "{py}");
     assert!(py.contains("async def rename(conn: Connection, *, name: str, id: int) -> int:"), "{py}");
     assert!(py.contains("mood=None if r[2] is None else Mood(r[2])"), "{py}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_row_queries_return_plain_values() {
+    let queries = "-- name: CountPeople :one\nselect count(*) from people;\n\n\
+                   -- name: PersonMood :one\nselect mood from people where id = @id;\n\n\
+                   -- name: NoName :many\nselect id, id + 1 from people;\n";
+    let dir = project("one", &[("db/schema.sql", SCHEMA), ("db/queries/q.sql", queries)]);
+    let output = pgc_in(&dir, &["query", "py"]);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(stderr.starts_with("error: column 2 of NoName has no name: give it one with `as`"), "{stderr}");
+    std::fs::write(dir.join("db/queries/q.sql"), queries.replace("id + 1", "id + 1 as next")).unwrap();
+    let output = pgc_in(&dir, &["query", "py"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let py = std::fs::read_to_string(dir.join("db/queries.py")).unwrap();
+    assert!(py.contains("async def count_people(conn: Connection) -> int:"), "{py}");
+    // None would mean either no row or a NULL mood, so the mood comes in a row.
+    assert!(py.contains("-> PersonMoodRow | None:"), "{py}");
+    assert!(!py.contains("| None | None"), "{py}");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -362,5 +384,75 @@ fn squash_makes_one_baseline() {
     assert!(baseline.contains("2_b.up.sql:2: insert into b"), "{baseline}");
     let nothing = pgc_in(&dir, &["schema", "squash"]);
     assert!(text(&nothing.stderr).contains("nothing to squash"), "{}", text(&nothing.stderr));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn json_output_for_programs() {
+    let bad = "-- name: Bad :one\nselect nope from people;\n\n-- name: Worse :one\nselect id from nothere;\n";
+    let dir = project(
+        "json",
+        &[("db/schema.sql", SCHEMA), ("db/queries/people.sql", QUERIES), ("db/queries/bad.sql", bad)],
+    );
+    let output = pgc_in(&dir, &["query", "check", "--format", "json"]);
+    assert!(!output.status.success());
+    assert!(output.stderr.is_empty(), "{}", text(&output.stderr));
+    let stdout = text(&output.stdout);
+    assert!(stdout.starts_with("{\n  \"ok\": false,"), "{stdout}");
+    // Every error, each with where it is.
+    assert!(stdout.contains("\"message\": \"column nope does not exist\""), "{stdout}");
+    assert!(stdout.contains("\"message\": \"relation nothere does not exist\""), "{stdout}");
+    assert!(stdout.contains("\"file\": \"db/queries/bad.sql\",\n      \"line\": 5,"), "{stdout}");
+
+    std::fs::remove_file(dir.join("db/queries/bad.sql")).unwrap();
+    let output = pgc_in(&dir, &["query", "check", "--format", "json"]);
+    assert!(output.status.success(), "{}", text(&output.stdout));
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("\"name\": \"CountByMood\",\n      \"kind\": \"one\""), "{stdout}");
+    assert!(stdout.contains("\"one_row\": true"), "{stdout}");
+
+    std::fs::write(dir.join("t.sql"), "create table t (id bigint primary key, at timestamp);\n").unwrap();
+    let output = pgc_in(&dir, &["lint", "--format", "json", "t.sql"]);
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("\"rule\": "), "{stdout}");
+
+    let output = pgc_in(&dir, &["schema", "diff", "--format", "json"]);
+    let stdout = text(&output.stdout);
+    assert!(stdout.contains("\"sql\": \"create type public.mood"), "{stdout}");
+    // Only the commands that print a result for programs take --format.
+    assert!(!pgc_in(&dir, &["schema", "apply", "--format", "json"]).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn migrations_with_warnings_wait_for_a_review() {
+    let dir = project("review", &[("db/schema.sql", SCHEMA)]);
+    assert!(pgc_in(&dir, &["schema", "gen", "init"]).status.success());
+    std::fs::write(dir.join("db/schema.sql"), SCHEMA.replace(", born date", "")).unwrap();
+    // In CI, apply never generates; it refuses before connecting to anything.
+    let output = Command::new(env!("CARGO_BIN_EXE_pgc"))
+        .args(["schema", "apply", "--db", "postgres://nowhere.invalid/x"])
+        .current_dir(&dir)
+        .env("CI", "true")
+        .output()
+        .unwrap();
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("apply does not generate one when CI is set"), "{stderr}");
+
+    assert!(pgc_in(&dir, &["schema", "gen", "drop_born"]).status.success());
+    let up = std::fs::read_dir(dir.join("db/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("drop_born.up.sql"))
+        .unwrap();
+    let text_of_up = std::fs::read_to_string(&up).unwrap();
+    assert!(text_of_up.starts_with("-- pgc:review "), "{text_of_up}");
+    let output = pgc_in(&dir, &["schema", "check"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("waits for a review"), "{}", text(&output.stderr));
+    let reviewed: String = text_of_up.lines().skip(1).map(|l| format!("{l}\n")).collect();
+    std::fs::write(&up, reviewed).unwrap();
+    assert!(pgc_in(&dir, &["schema", "check"]).status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }

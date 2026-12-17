@@ -172,7 +172,10 @@ pub fn generate(queries: &[(&Query, &Analysis)]) -> Result<String, (usize, Strin
             imports.extend(ty.imports);
             fields.push((field.clone(), ty.name));
         }
-        let single = analysis.columns.len() == 1;
+        // A `:one` query that may find no row returns None then, so a single
+        // column that may be NULL needs a row around it, to tell the two apart.
+        let ambiguous = query.kind == Kind::One && !analysis.one_row && analysis.columns[0].nullable;
+        let single = analysis.columns.len() == 1 && !ambiguous;
         let row_class = format!("{}Row", pascal(&query.name));
         let row_type = if single { fields[0].1.clone() } else { row_class.clone() };
 
@@ -200,6 +203,7 @@ pub fn generate(queries: &[(&Query, &Analysis)]) -> Result<String, (usize, Strin
             call(&row_class, &values, indent)
         };
         let result = match query.kind {
+            Kind::One if analysis.one_row => row_type.clone(),
             Kind::One => format!("{row_type} | None"),
             Kind::Many => format!("list[{row_type}]"),
             Kind::Exec => "None".into(),
@@ -240,7 +244,11 @@ pub fn generate(queries: &[(&Query, &Analysis)]) -> Result<String, (usize, Strin
         match query.kind {
             Kind::One => {
                 body.push_str(&await_call("fetchrow", "r = "));
-                body.push_str("    if r is None:\n        return None\n");
+                if analysis.one_row {
+                    body.push_str("    assert r is not None  # It always returns one row.\n");
+                } else {
+                    body.push_str("    if r is None:\n        return None\n");
+                }
                 let line = format!("    return {}", build(11));
                 if line.len() <= WIDTH || single {
                     body.push_str(&format!("{line}\n"));

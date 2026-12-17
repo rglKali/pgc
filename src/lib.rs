@@ -21,6 +21,7 @@ mod power;
 mod printer;
 pub mod query;
 pub mod schema;
+pub mod suggest;
 
 pub use error::{ErrorKind, ParseError};
 

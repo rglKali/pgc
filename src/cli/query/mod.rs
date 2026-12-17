@@ -70,13 +70,42 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
                 continue;
             }
         };
+        if query.doc.first().is_some_and(|line| line.ends_with(PLACEHOLDER)) {
+            let message = format!(
+                "the documentation of {} is still the placeholder from `pgc query new`: say what it does",
+                query.name
+            );
+            reporter.warning(source, &message, query.name_span);
+        }
         let [statement] = &statements[..] else {
             let message = format!("query {} must be one statement, not {}", query.name, statements.len());
             reporter.error_at(source, &message, query.name_span);
             continue;
         };
         match pgc::query::analyze(&catalog, statement) {
-            Ok(analysis) => analyses.push(analysis),
+            Ok(analysis) => {
+                // One column needs no name: it is returned as a plain value.
+                let unnamed: Vec<String> = analysis
+                    .columns
+                    .iter()
+                    .enumerate()
+                    .filter(|(_, c)| analysis.columns.len() > 1 && c.name == pgc::query::UNNAMED)
+                    .map(|(i, _)| (i + 1).to_string())
+                    .collect();
+                if !unnamed.is_empty() {
+                    let message = format!(
+                        "{} {} of {} {} no name: give {} one with `as`, such as `count(*) + 1 as total`",
+                        if unnamed.len() == 1 { "column" } else { "columns" },
+                        unnamed.join(", "),
+                        query.name,
+                        if unnamed.len() == 1 { "has" } else { "have" },
+                        if unnamed.len() == 1 { "it" } else { "each" },
+                    );
+                    reporter.error_at(source, &message, query.name_span);
+                    continue;
+                }
+                analyses.push(analysis)
+            }
             Err(error) => {
                 let span = Span {
                     start: query.file_offset(error.span.start),
@@ -124,8 +153,35 @@ fn signatures(analysed: &Analysed) -> String {
     out
 }
 
+/// Each query as `check --format json` gives it.
+fn queries_json(analysed: &Analysed) -> serde_json::Value {
+    let typed = |name: String, ty: &Type, nullable: bool| serde_json::json!({ "name": name, "type": ty.to_string(), "nullable": nullable });
+    analysed
+        .queries
+        .iter()
+        .zip(&analysed.analyses)
+        .map(|(query, analysis)| {
+            let source = &analysed.sources[query.file];
+            let line = source.text[..query.name_span.start.min(source.text.len())].matches('\n').count() + 1;
+            serde_json::json!({
+                "name": query.name,
+                "kind": query.kind.as_str().trim_start_matches(':'),
+                "file": source.name,
+                "line": line,
+                "params": analysis.params.iter().enumerate().map(|(i, p)| {
+                    let name = query.named_params.get(i).cloned().unwrap_or_else(|| format!("${}", i + 1));
+                    typed(name, &p.ty, p.nullable)
+                }).collect::<Vec<_>>(),
+                "columns": analysis.columns.iter().map(|c| typed(c.name.clone(), &c.ty, c.nullable)).collect::<Vec<_>>(),
+                "one_row": analysis.one_row,
+            })
+        })
+        .collect()
+}
+
 pub fn check(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
     let analysed = analyse(config, verbose, reporter)?;
+    reporter.set("queries", queries_json(&analysed));
     let files = analysed.sources.len();
     reporter.info(&format!(
         "ok: {} quer{} in {} file{}",
@@ -214,6 +270,9 @@ pub fn py(config: &Config, out: Option<PathBuf>, verbose: bool, reporter: &mut R
 }
 
 /// The template `new` writes.
+/// The documentation that `pgc query new` writes, for the person to replace.
+const PLACEHOLDER: &str = "says what it does here; this comment becomes the function's documentation.";
+
 fn template(name: &str, kind: Kind) -> String {
     let sql = match kind {
         Kind::One => "select id, name from users where id = @id",
@@ -223,7 +282,7 @@ fn template(name: &str, kind: Kind) -> String {
     };
     format!(
         "-- name: {name} {}\n\
-         -- {name} says what it does here; this comment becomes the function's documentation.\n\
+         -- {name} {PLACEHOLDER}\n\
          {sql};\n",
         kind.as_str()
     )

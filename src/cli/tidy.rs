@@ -120,7 +120,7 @@ pub fn rules() -> String {
 /// `pgc lint --explain`.
 pub fn explain(name: &str, reporter: &mut Reporter) -> Option<String> {
     let Some(rule) = lint::rule(name) else {
-        reporter.error(&format!("there is no rule {name}; `pgc lint --rules` lists them"));
+        reporter.error(&format!("there is no rule {name}{}", rule_hint(name)));
         return None;
     };
     let mut out = format!("{}: {}\n\n", rule.name, rule.summary);
@@ -157,7 +157,7 @@ pub fn lint(
     options.ignore.extend(ignore.iter().flat_map(|i| i.split(',')).map(|i| i.trim().to_string()));
     for name in &options.ignore {
         if lint::rule(name).is_none() {
-            reporter.error(&format!("there is no rule {name} to ignore; `pgc lint --rules` lists them"));
+            reporter.error(&format!("there is no rule {name} to ignore{}", rule_hint(name)));
             return None;
         }
     }
@@ -203,8 +203,7 @@ pub fn lint(
                 for diagnostic in found {
                     problems += 1;
                     fixable += usize::from(!diagnostic.fix.is_empty());
-                    let message = format!("{} [{}]", diagnostic.message, diagnostic.rule);
-                    reporter.warning(source, &message, diagnostic.span);
+                    reporter.finding(source, diagnostic.rule, &diagnostic.message, diagnostic.span);
                 }
             }
         }
@@ -225,4 +224,12 @@ pub fn lint(
         reporter.info(&summary.join("; "));
     }
     Some(String::new())
+}
+
+/// The rule a misspelled name likely means, or where the rules are listed.
+fn rule_hint(name: &str) -> String {
+    match pgc::suggest::closest(name, pgc::lint::RULES.iter().map(|r| r.name)) {
+        Some(rule) => format!("; did you mean {rule}?"),
+        None => "; `pgc lint --rules` lists them".into(),
+    }
 }
