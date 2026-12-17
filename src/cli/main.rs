@@ -79,6 +79,7 @@ Examples:
   pgc schema gen add_orders        write it to migrations/<time>_add_orders.sql
   pgc schema apply --dry-run       what apply would do, without doing it
   pgc schema apply                 generate if needed, then run new migrations
+  pgc schema down --discard        undo the newest migration and delete its files
   pgc schema check                 for CI: fail if a migration is missing";
 
 const QUERY_LONG_ABOUT: &str = "\
@@ -297,13 +298,15 @@ how to make it a rename.")]
 
     /// Write the SQL that the migrations are missing as a new migration
     #[command(long_about = "\
-Write the SQL that the migrations are missing as a new migration,
-migrations/<version>_<name>.sql. The version is the UTC time, so migrations
-sort in the order they were made. Warnings are written into the file as
-comments. Review and edit the file before it is applied: once a database has
-run it, it must not change.
+Write the SQL that the migrations are missing as a new migration: two files,
+migrations/<version>_<name>.up.sql, which makes the change, and
+<version>_<name>.down.sql, which undoes it for `pgc schema down`. The version
+is the UTC time, so migrations sort in the order they were made. Warnings,
+such as data that would be lost, are written into the files as comments.
+Review and edit both before the migration is applied: once a database has
+run it, the up file must not change.
 
-Prints the path of the new file. Writes nothing when there are no changes.")]
+Prints the path of the up file. Writes nothing when there are no changes.")]
     Gen {
         /// A name for the file, such as add_orders. By default, made from the first change.
         name: Option<String>,
@@ -312,8 +315,8 @@ Prints the path of the new file. Writes nothing when there are no changes.")]
     /// Run the migrations the database has not run, generating one first if needed
     #[command(long_about = "\
 Run the migrations the database has not run yet, in order, each in its own
-transaction. A migration whose first line is `-- pgc:no-transaction` runs
-outside one, for statements such as CREATE INDEX CONCURRENTLY.
+transaction. An up or down file whose first line is `-- pgc:no-transaction`
+runs outside one, for statements such as CREATE INDEX CONCURRENTLY.
 
 If the schema files have changes that no migration makes, a migration is
 generated first, as `pgc schema gen` would. If it comes with warnings, such as
@@ -342,8 +345,39 @@ run. Without a database, only the files are compared.")]
     #[command(long_about = "\
 Fail unless the schema files and the migrations load without errors, and the
 migrations make exactly the schema the files describe. For CI and pre-commit
-hooks. No database is needed. On failure, prints the missing SQL.")]
+hooks. No database is needed. On failure, prints the missing SQL.
+
+Each down file is checked too: run after its up file, it must give back the
+schema from before it.")]
     Check,
+
+    /// Undo the newest migrations the database has run, with their down files
+    #[command(long_about = "\
+Undo the newest migration the database has run, or the newest --steps of them,
+by running their down files, newest first, each in its own transaction.
+
+For development, to redo the newest migration on your own database: run
+`pgc schema down --discard`, which also deletes its files, edit the schema
+files, and run `pgc schema apply`, which generates it again. Without --discard
+the files stay, to be edited by hand or applied again as they are. Do not undo
+a migration that other databases have run.
+
+A down file that loses data, such as one that drops a table the up file
+created, carries warnings; down stops on them unless --force is given.")]
+    Down {
+        /// How many migrations to undo, newest first.
+        #[arg(long, default_value_t = 1, value_name = "N")]
+        steps: usize,
+        /// Print the down files that would run, without running anything.
+        #[arg(long)]
+        dry_run: bool,
+        /// Delete the files of the migrations undone, to generate them again.
+        #[arg(long)]
+        discard: bool,
+        /// Undo even when the down files warn that data will be lost.
+        #[arg(long)]
+        force: bool,
+    },
 
     /// Summarise the schema, or print it as one SQL script
     #[command(long_about = "\
@@ -484,6 +518,10 @@ fn main() -> ExitCode {
                     }
                     SchemaCommand::Status => schema::status(&config, verbose, &mut reporter),
                     SchemaCommand::Check => schema::check(&config, verbose, &mut reporter),
+                    SchemaCommand::Down { steps, dry_run, discard, force } => {
+                        let options = schema::DownOptions { steps, dry_run, discard, force };
+                        schema::down(&config, &options, &mut reporter)
+                    }
                     SchemaCommand::Show { paths, sql } => {
                         schema::show(&config, &paths, sql, verbose, &mut reporter)
                     }

@@ -242,3 +242,40 @@ fn lint_reports_fixes_and_explains() {
     assert!(text(&rules.stdout).lines().count() >= 15);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn gen_writes_a_down_file_that_check_verifies() {
+    let dir = project(
+        "updown",
+        &[
+            ("schema/s.sql", "create table users (id bigint primary key, email text);\n"),
+            ("migrations/1_init.sql", "create table users (id bigint primary key);\n"),
+        ],
+    );
+    let generated = pgc_in(&dir, &["schema", "gen", "email"]);
+    assert!(generated.status.success(), "{}", text(&generated.stderr));
+    let up = dir.join(text(&generated.stdout).trim());
+    assert!(up.to_string_lossy().ends_with("_email.up.sql"), "{}", up.display());
+    let down = std::path::PathBuf::from(up.to_string_lossy().replace(".up.sql", ".down.sql"));
+    let down_text = std::fs::read_to_string(&down).unwrap();
+    assert!(down_text.contains("-- warning: drops column public.users.email and its data\n"), "{down_text}");
+    assert!(down_text.ends_with("\nalter table public.users drop column email;\n"), "{down_text}");
+    assert!(
+        pgc_in(&dir, &["schema", "check"]).status.success(),
+        "a single .sql file is an up file without a down"
+    );
+
+    std::fs::write(&down, "select 1;\n").unwrap();
+    let check = pgc_in(&dir, &["schema", "check"]);
+    assert!(!check.status.success());
+    let stderr = text(&check.stderr);
+    assert!(
+        stderr.contains("does not undo") && stderr.contains("alter table public.users drop column email;"),
+        "{stderr}"
+    );
+
+    std::fs::remove_file(&up).unwrap();
+    let orphan = pgc_in(&dir, &["schema", "check"]);
+    assert!(text(&orphan.stderr).contains("_email.up.sql for it to undo"), "{}", text(&orphan.stderr));
+    std::fs::remove_dir_all(dir).unwrap();
+}

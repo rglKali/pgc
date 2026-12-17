@@ -599,6 +599,24 @@ impl Differ<'_> {
             (_, new_parent) => {
                 // Detaching came first, in `Catalog::diff`.
                 if let Some((parent, bound)) = new_parent {
+                    // PostgreSQL wants the parent's CHECK constraints on the
+                    // table before it becomes a partition.
+                    let checks = self.new.table(&parent.schema, &parent.name).map_or(vec![], |p| {
+                        p.constraints
+                            .iter()
+                            .filter(|c| matches!(c.kind, TableConstraintKind::Check { .. }))
+                            .filter(|c| !old.constraints.iter().any(|o| o.name == c.name && o.kind == c.kind))
+                            .cloned()
+                            .collect::<Vec<_>>()
+                    });
+                    for check in checks {
+                        let action = AlterTableAction::AddConstraint(Box::new(TableConstraint {
+                            name: Some(ident(&check.name)),
+                            kind: check.kind,
+                            attributes: check.attributes,
+                        }));
+                        self.r.foreign_keys.push((path.clone(), alter_table(name, false, action)));
+                    }
                     let action = AlterTableAction::AttachPartition {
                         partition: object_name(name),
                         bound: Some(bound.clone()),
@@ -765,7 +783,13 @@ impl Differ<'_> {
                 actions.push(AlterColumnAction::AddIdentity { always: identity.always, options });
             }
             (Some(_), None) => {
-                actions.push(AlterColumnAction::DropIdentity { if_exists: false });
+                // With the drops, before anything is created: a new sequence
+                // may take the name of the identity's own.
+                let action = AlterTableAction::AlterColumn {
+                    name: ident(&new.name),
+                    action: AlterColumnAction::DropIdentity { if_exists: false },
+                };
+                self.drops[Phase::Columns as usize].push((None, alter_table(table, false, action)));
                 // The column stays NOT NULL.
                 if !new.not_null {
                     actions.push(AlterColumnAction::DropNotNull);
@@ -862,8 +886,13 @@ impl Differ<'_> {
             }
         }
         if let Some(name) = &new_name {
-            let old_comment =
-                if old_name.as_ref() == Some(name) { old.not_null_comment.clone() } else { None };
+            // A renamed constraint keeps its comment; one made again has none.
+            let kept = if identity_involved || follows_parent {
+                old_name.as_ref() == Some(name)
+            } else {
+                old_name.is_some() && (old.not_null_not_valid || !new.not_null_not_valid)
+            };
+            let old_comment = if kept { old.not_null_comment.clone() } else { None };
             self.comment(on_table(ObjectKind::Constraint, name, table), &old_comment, &new.not_null_comment);
         }
         if old.storage != new.storage {
@@ -907,6 +936,24 @@ impl Differ<'_> {
                 let columns_dropped =
                     constraint_columns(&constraint.kind).iter().any(|c| new.column(c).is_none());
                 if columns_dropped && kept.is_none() {
+                    continue;
+                }
+                // A table that becomes a partition gives its CHECK constraints
+                // to the parent's of the same name when it is attached.
+                let attached = old.partition_of != new.partition_of
+                    && kept.is_none()
+                    && matches!(constraint.kind, TableConstraintKind::Check { .. })
+                    && new
+                        .partition_of
+                        .as_ref()
+                        .and_then(|(p, _)| self.new.table(&p.schema, &p.name))
+                        .is_some_and(|parent| {
+                            parent
+                                .constraints
+                                .iter()
+                                .any(|c| c.name == constraint.name && c.kind == constraint.kind)
+                        });
+                if attached {
                     continue;
                 }
                 let phase = if matches!(constraint.kind, TableConstraintKind::ForeignKey { .. }) {

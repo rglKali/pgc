@@ -1,9 +1,12 @@
 //! Migration files and the table that records which ones a database has run.
 //!
-//! A migration is a `.sql` file in the migrations directory named
-//! `<version>_<name>.sql`, where the version is the UTC time it was made,
-//! such as `20261217093000_create_users.sql`. They run in version order, each
-//! in its own transaction, unless its first line is `-- pgc:no-transaction`.
+//! A migration is a pair of files in the migrations directory,
+//! `<version>_<name>.up.sql` and `<version>_<name>.down.sql`, where the
+//! version is the UTC time it was made, such as `20261217093000`. The up file
+//! makes the change, the down file undoes it. A single `<version>_<name>.sql`
+//! is an up file without a down file. Migrations run in version order, each
+//! in its own transaction, unless the file's first line is
+//! `-- pgc:no-transaction`.
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -17,12 +20,41 @@ pub const NO_TRANSACTION: &str = "-- pgc:no-transaction";
 pub struct Migration {
     pub version: String,
     pub name: String,
+    /// The up file.
+    pub path: PathBuf,
+    pub source: Source,
+    pub down: Option<Down>,
+}
+
+pub struct Down {
     pub path: PathBuf,
     pub source: Source,
 }
 
+impl Down {
+    /// The `-- warning:` comments at the top of the file, as `pgc schema gen`
+    /// writes them.
+    pub fn warnings(&self) -> Vec<String> {
+        let mut warnings: Vec<String> = Vec::new();
+        for line in self.source.text.lines() {
+            let line = line.trim();
+            if let Some(warning) = line.strip_prefix("-- warning: ") {
+                warnings.push(warning.to_string());
+            } else if let Some(more) = line.strip_prefix("--   ")
+                && let Some(last) = warnings.last_mut()
+            {
+                last.push(' ');
+                last.push_str(more.trim());
+            } else if !line.is_empty() && !line.starts_with("--") {
+                break;
+            }
+        }
+        warnings
+    }
+}
+
 impl Migration {
-    /// The file name without `.sql`, as `status` shows it.
+    /// The file name without `.up.sql`, as `status` shows it.
     pub fn id(&self) -> String {
         format!("{}_{}", self.version, self.name)
     }
@@ -48,33 +80,55 @@ pub fn list(dir: &Path) -> Result<Vec<Migration>, String> {
         return Ok(vec![]);
     }
     let entries = std::fs::read_dir(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
-    let mut migrations = Vec::new();
+    let mut paths: Vec<PathBuf> = Vec::new();
     for entry in entries {
         let path = entry.map_err(|e| e.to_string())?.path();
-        if path.extension().is_none_or(|e| e != "sql") {
-            continue;
+        if path.extension().is_some_and(|e| e == "sql") {
+            paths.push(path);
         }
+    }
+    paths.sort();
+    let mut migrations: Vec<Migration> = Vec::new();
+    let mut downs: Vec<(String, String, PathBuf)> = Vec::new();
+    for path in paths {
         let stem = path.file_stem().and_then(|s| s.to_str()).unwrap_or_default();
+        let (stem, down) = match (stem.strip_suffix(".up"), stem.strip_suffix(".down")) {
+            (Some(stem), _) => (stem, false),
+            (_, Some(stem)) => (stem, true),
+            _ => (stem, false),
+        };
         let (version, name) = stem.split_once('_').unwrap_or((stem, ""));
         if version.is_empty() || !version.bytes().all(|b| b.is_ascii_digit()) {
             return Err(format!(
-                "{}: migration files are named <version>_<name>.sql, with a number for a version",
+                "{}: migration files are named <version>_<name>.up.sql and <version>_<name>.down.sql, \
+                 with a number for a version",
                 path.display()
             ));
         }
+        if down {
+            downs.push((version.to_string(), name.to_string(), path));
+            continue;
+        }
+        if let Some(other) = migrations.iter().find(|m| m.version == version) {
+            return Err(format!("{} and {} have the same version", other.path.display(), path.display()));
+        }
         let source = input::read(&path).map_err(|e| e.to_string())?;
-        migrations.push(Migration { version: version.to_string(), name: name.to_string(), path, source });
+        migrations.push(Migration {
+            version: version.to_string(),
+            name: name.to_string(),
+            path,
+            source,
+            down: None,
+        });
+    }
+    for (version, name, path) in downs {
+        let Some(migration) = migrations.iter_mut().find(|m| m.version == version && m.name == name) else {
+            return Err(format!("{}: there is no {version}_{name}.up.sql for it to undo", path.display()));
+        };
+        let source = input::read(&path).map_err(|e| e.to_string())?;
+        migration.down = Some(Down { path, source });
     }
     migrations.sort_by(|a, b| (a.version.len(), &a.version).cmp(&(b.version.len(), &b.version)));
-    for pair in migrations.windows(2) {
-        if pair[0].version == pair[1].version {
-            return Err(format!(
-                "{} and {} have the same version",
-                pair[0].path.display(),
-                pair[1].path.display()
-            ));
-        }
-    }
     Ok(migrations)
 }
 
@@ -182,10 +236,30 @@ pub fn applied(client: &mut Client) -> Result<Vec<Applied>, String> {
         .collect())
 }
 
-/// Runs a migration and records it, in one transaction unless the file says
-/// otherwise. Returns the error and the byte offset in the file it points at.
+/// Runs a migration's up file and records it, in one transaction unless
+/// the file says otherwise. Returns the error and the byte offset in the
+/// file it points at.
 pub fn run(client: &mut Client, migration: &Migration) -> Result<(), (String, Option<usize>)> {
-    let text = &migration.source.text;
+    let record = "INSERT INTO pgc.migrations (version, name, checksum) VALUES ($1, $2, $3)";
+    let checksum = migration.checksum();
+    execute(client, &migration.source.text, record, &[&migration.version, &migration.name, &checksum])
+}
+
+/// Runs a migration's down file and forgets the migration, the same way.
+pub fn revert(
+    client: &mut Client,
+    migration: &Migration,
+    down: &Down,
+) -> Result<(), (String, Option<usize>)> {
+    execute(client, &down.source.text, "DELETE FROM pgc.migrations WHERE version = $1", &[&migration.version])
+}
+
+fn execute(
+    client: &mut Client,
+    text: &str,
+    record: &str,
+    values: &[&(dyn postgres::types::ToSql + Sync)],
+) -> Result<(), (String, Option<usize>)> {
     let fail = |e: postgres::Error| {
         let offset = e.as_db_error().and_then(|db| match db.position() {
             Some(postgres::error::ErrorPosition::Original(position)) => {
@@ -197,19 +271,16 @@ pub fn run(client: &mut Client, migration: &Migration) -> Result<(), (String, Op
         (error_text(&e), offset)
     };
     client.batch_execute(CREATE_TABLE).map_err(fail)?;
-    let record = "INSERT INTO pgc.migrations (version, name, checksum) VALUES ($1, $2, $3)";
-    let values: [&(dyn postgres::types::ToSql + Sync); 3] =
-        [&migration.version, &migration.name, &migration.checksum()];
     // Unqualified names mean `public`, as when pgc reads the files, whatever
     // the user's own search path.
     client.batch_execute("SET search_path = public").map_err(fail)?;
     if text.trim_start().starts_with(NO_TRANSACTION) {
         client.batch_execute(text).map_err(fail)?;
-        client.execute(record, &values).map_err(fail)?;
+        client.execute(record, values).map_err(fail)?;
     } else {
         let mut transaction = client.transaction().map_err(fail)?;
         transaction.batch_execute(text).map_err(fail)?;
-        transaction.execute(record, &values).map_err(fail)?;
+        transaction.execute(record, values).map_err(fail)?;
         transaction.commit().map_err(fail)?;
     }
     Ok(())

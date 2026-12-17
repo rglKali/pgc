@@ -1553,7 +1553,20 @@ impl Applier<'_> {
                     if self.table(&name).partition_by.is_none() {
                         return self.err(format!("table {name} is not partitioned"));
                     }
-                    self.catalog.table_mut(&child).partition_of = Some((name, bound.clone()));
+                    // The table's CHECK constraints that match the parent's
+                    // become the parent's, which a partition does not own.
+                    let checks: Vec<String> = self
+                        .table(&name)
+                        .constraints
+                        .iter()
+                        .filter(|c| matches!(c.kind, TableConstraintKind::Check { .. }))
+                        .map(|c| c.name.clone())
+                        .collect();
+                    let table = self.catalog.table_mut(&child);
+                    table.constraints.retain(|c| {
+                        !(matches!(c.kind, TableConstraintKind::Check { .. }) && checks.contains(&c.name))
+                    });
+                    table.partition_of = Some((name, bound.clone()));
                     return Ok(());
                 }
                 AlterTableAction::DetachPartition { partition, .. } => {
