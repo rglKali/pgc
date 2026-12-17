@@ -93,20 +93,78 @@ type R<T> = Result<T, Error>;
 
 /// Works out the parameter and result types of a `SELECT`, `INSERT`,
 /// `UPDATE` or `DELETE`. Unqualified names are looked up in `public`.
+/// The names that SQL in a PL/pgSQL function can use besides columns: its
+/// variables, and the types of its arguments for `$1`, `$2` and so on.
+#[derive(Debug, Clone, Default)]
+pub struct Variables {
+    pub names: Vec<Variable>,
+    pub params: Vec<Type>,
+    /// Tables known by name only in the function: the transition tables of
+    /// triggers (`referencing new table as inserted`).
+    pub tables: Vec<(String, Vec<Column>)>,
+}
+
+#[derive(Debug, Clone)]
+pub struct Variable {
+    pub name: String,
+    pub ty: Type,
+    /// The fields of a record or row, when they are known: `new` in a
+    /// trigger has the columns of its table.
+    pub fields: Option<Vec<Column>>,
+}
+
+impl Variables {
+    fn get(&self, name: &str) -> Option<&Variable> {
+        // The innermost declaration is last.
+        self.names.iter().rev().find(|v| v.name == name)
+    }
+}
+
+/// Analyses SQL in a PL/pgSQL function: a name that is not a column is
+/// looked for in `variables`, and one that is both is ambiguous, as
+/// PostgreSQL has it by default (`plpgsql.variable_conflict = error`).
+pub fn analyze_with(
+    catalog: &Catalog,
+    statement: &Statement,
+    variables: &Variables,
+) -> Result<Analysis, Error> {
+    let mut analyzer = Analyzer::new(catalog);
+    analyzer.variables = Some(variables);
+    analyzer.ctes.push(variables.tables.clone());
+    analyzer.params = variables
+        .params
+        .iter()
+        .map(|ty| Some(Param { name: None, ty: ty.clone(), nullable: true }))
+        .collect();
+    let columns = analyzer.statement(statement)?;
+    Ok(Analysis { params: vec![], columns, one_row: one_row(statement) })
+}
+
+impl Error {
+    /// Whether the error is about what pgc cannot infer, rather than about
+    /// the query: a function or operator whose result type it does not
+    /// know, or a value it cannot tell the type of. Such errors ask for a
+    /// cast in queries; in function bodies they are no mistake.
+    pub fn is_inference_gap(&self) -> bool {
+        self.message.starts_with("pgc does not know") || self.message.starts_with("cannot tell")
+    }
+}
+
+/// The columns of a table or view, if there is one of that name.
+pub(crate) fn relation_columns(catalog: &Catalog, name: &QualifiedName) -> Option<Vec<Column>> {
+    let ident = |name: &str| crate::ast::Ident { name: name.into(), span: Span::default() };
+    let object = ObjectName(vec![ident(&name.schema), ident(&name.name)]);
+    Analyzer::new(catalog).relation(&object, Span::default()).ok().map(|r| r.columns)
+}
+
+/// A type as written in the schema, as queries see it.
+pub(crate) fn resolve_type(catalog: &Catalog, data_type: &crate::ast::DataType) -> Type {
+    types::resolve(catalog, data_type)
+}
+
 pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Analysis, Error> {
     let mut analyzer = Analyzer::new(catalog);
-    let columns = match &statement.kind {
-        StatementKind::Query(query) => analyzer.query(query, &[])?,
-        StatementKind::Insert(insert) => analyzer.insert(insert)?,
-        StatementKind::Update(update) => analyzer.update(update)?,
-        StatementKind::Delete(delete) => analyzer.delete(delete)?,
-        _ => {
-            return Err(Error {
-                message: "pgc generates code for SELECT, INSERT, UPDATE and DELETE statements".into(),
-                span: statement.span,
-            });
-        }
-    };
+    let columns = analyzer.statement(statement)?;
     let mut params = Vec::new();
     for (i, param) in analyzer.params.iter().enumerate() {
         let number = i + 1;
@@ -264,6 +322,8 @@ struct Analyzer<'a> {
     /// The output columns of the select being analysed, which `ORDER BY` and
     /// `GROUP BY` can name.
     outputs: Vec<Vec<Column>>,
+    /// In PL/pgSQL, the function's variables.
+    variables: Option<&'a Variables>,
 }
 
 fn error<T>(message: impl Into<String>, span: Span) -> R<T> {
@@ -307,7 +367,36 @@ impl<'a> Analyzer<'a> {
             scopes: Vec::new(),
             ctes: Vec::new(),
             outputs: Vec::new(),
+            variables: None,
         }
+    }
+
+    fn statement(&mut self, statement: &Statement) -> R<Vec<Column>> {
+        match &statement.kind {
+            StatementKind::Query(query) => self.query(query, &[]),
+            StatementKind::Insert(insert) => self.insert(insert),
+            StatementKind::Update(update) => self.update(update),
+            StatementKind::Delete(delete) => self.delete(delete),
+            _ => error("pgc generates code for SELECT, INSERT, UPDATE and DELETE statements", statement.span),
+        }
+    }
+
+    fn variable(&self, name: &str) -> Option<&'a Variable> {
+        self.variables.and_then(|v| v.get(name))
+    }
+
+    /// A column that is also a variable cannot be told from it.
+    fn not_a_variable(&self, column: &str, span: Span) -> R<()> {
+        if self.variable(column).is_some() {
+            return error(
+                format!(
+                    "{column} is ambiguous: it is both a column and a variable; qualify the column with its \
+                     table, or rename the variable"
+                ),
+                span,
+            );
+        }
+        Ok(())
     }
 
     // ------------------------------------------------------------ statements
@@ -1010,6 +1099,28 @@ impl<'a> Analyzer<'a> {
 
     // ----------------------------------------------------------- expressions
 
+    /// `record.field`, or a variable qualified with the label of its block
+    /// or the name of its function, in PL/pgSQL.
+    fn field(&self, parts: &[&str], span: Span) -> R<Option<Typed>> {
+        let [record, field] = parts else { return Ok(None) };
+        if let Some(variable) = self.variable(record) {
+            let Some(fields) = &variable.fields else {
+                return Ok(Some(Typed { ty: Type::Unknown, nullable: true }));
+            };
+            return match fields.iter().find(|c| c.name == *field) {
+                Some(found) => Ok(Some(Typed { ty: found.ty.clone(), nullable: true })),
+                None => error(
+                    format!(
+                        "record {record} has no field {field}{}",
+                        crate::suggest::hint(field, fields.iter().map(|c| c.name.as_str()))
+                    ),
+                    span,
+                ),
+            };
+        }
+        Ok(self.variable(field).map(|v| Typed { ty: v.ty.clone(), nullable: true }))
+    }
+
     fn column(&self, name: &ObjectName, span: Span) -> R<Typed> {
         let parts: Vec<&str> = name.0.iter().map(|i| i.name.as_str()).collect();
         let typed = |c: &Column| Typed { ty: c.ty.clone(), nullable: c.nullable };
@@ -1021,6 +1132,9 @@ impl<'a> Analyzer<'a> {
                         .iter()
                         .filter_map(|r| r.columns.iter().find(|c| c.name == column))
                         .collect();
+                    if !found.is_empty() {
+                        self.not_a_variable(column, span)?;
+                    }
                     match found[..] {
                         [] => {}
                         [one] => return Ok(typed(one)),
@@ -1032,6 +1146,9 @@ impl<'a> Analyzer<'a> {
                             );
                         }
                     }
+                }
+                if let Some(variable) = self.variable(column) {
+                    return Ok(Typed { ty: variable.ty.clone(), nullable: true });
                 }
                 if let Some(ty) = system_column(column)
                     && self.scopes.iter().any(|scope| scope.relations.iter().any(|r| r.table.is_some()))
@@ -1065,6 +1182,9 @@ impl<'a> Analyzer<'a> {
             [.., column] => {
                 let relation_name = ObjectName(name.0[..name.0.len() - 1].to_vec());
                 let Some(relation) = self.find_relation(&relation_name) else {
+                    if let Some(found) = self.field(&parts, span)? {
+                        return Ok(found);
+                    }
                     return error(format!("no table {relation_name} in FROM"), span);
                 };
                 match relation.columns.iter().find(|c| c.name == column) {

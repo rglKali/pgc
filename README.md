@@ -210,6 +210,12 @@ async def get_user(conn: Connection, *, email: str) -> GetUserRow | None: ...
 | Aliases and names | `implicit-alias`, `unused-alias`, `needless-quotes`, `quoted-name` |
 | Types ([Don't Do This](https://wiki.postgresql.org/wiki/Don't_Do_This)) | `prefer-timestamptz`, `prefer-text`, `prefer-jsonb`, `prefer-identity`, `prefer-bigint-key`, `no-money` |
 | Schema | `primary-key`, `foreign-key-index`, `foreign-key-type` |
+| Functions | `plpgsql` |
+
+`plpgsql` reads the body of every PL/pgSQL function and checks its expressions and queries against
+the schema, as PostgreSQL would when the function runs: `new` and `old` are the rows of the tables
+whose triggers call it. A trigger that sets a renamed column fails `pgc check`, not the first update
+in production. Dynamic SQL (`execute`) is not checked.
 
 Silence a finding with `-- noqa` or `-- noqa: rule` on its line, or a rule with `[lint] ignore` in
 `pgc.toml`.

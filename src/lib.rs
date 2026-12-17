@@ -17,6 +17,7 @@ mod keywords;
 mod lexer;
 pub mod lint;
 mod parser;
+pub mod plpgsql;
 mod power;
 mod printer;
 pub mod query;

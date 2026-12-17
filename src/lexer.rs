@@ -29,6 +29,8 @@ pub(crate) enum TokenKind {
     Comma,
     Semicolon,
     Dot,
+    /// `..`, for the ranges of PL/pgSQL's `for` loops.
+    DotDot,
     Colon,
     /// `::`
     Cast,
@@ -172,6 +174,10 @@ impl<'a> Lexer<'a> {
             b']' => Some(TokenKind::RBracket),
             b',' => Some(TokenKind::Comma),
             b';' => Some(TokenKind::Semicolon),
+            b'.' if self.peek(1) == b'.' => {
+                self.pos += 2;
+                return Ok(TokenKind::DotDot);
+            }
             b'.' if !self.peek(1).is_ascii_digit() => Some(TokenKind::Dot),
             b':' => {
                 let (kind, width) = match self.peek(1) {

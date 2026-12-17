@@ -40,6 +40,7 @@ src/
   query/                            type and nullability inference for queries
   format/                           pgc fmt: a token-based layout printer (doc.rs)
   lint/                             pgc lint: rules on the AST and the model
+  plpgsql/                          PL/pgSQL bodies: a parser, and a check with the query analyser
   cli/                              the pgc binary (clap)
     main.rs                         commands, options and their help
     config.rs                       flags, PGC_* variables and pgc.toml
@@ -127,6 +128,18 @@ schema creates the extension; otherwise the error says which `create extension` 
 comment every extension comes with is compared only when both sides have one. Other extensions
 are kept as written: their types travel as text, their functions need a cast.
 
+### Triggers and PL/pgSQL
+
+Done: triggers were modelled already (`instead of` on views, constraint triggers, transition
+tables, `when`, enabling); `tests/pg/triggers` checks their migrations. PL/pgSQL bodies are read by
+`src/plpgsql/`, a parser for `pl_gram.y`'s statements that keeps the SQL in them as ranges, and
+checked by the `plpgsql` lint rule: each expression and query goes through the query analyser
+(`query::analyze_with`) with the function's variables in scope, as PostgreSQL has them, and an
+error where a name is both a column and a variable (`variable_conflict = error`). `new` and `old`
+are the rows of each table whose triggers call the function. What pgc cannot infer (the type of a
+function it does not know) is no finding: only what cannot work is. It is a lint rule rather than
+a schema error so that `-- noqa` can overrule it. Functions in other languages are out of scope.
+
 ### Safer migrations
 
 Done: `schema gen` writes plain, transactional DDL, with a `-- note:` above each statement that
@@ -160,8 +173,6 @@ Not taken:
 - **More extensions**, as people need them: each is an entry in `src/schema/extensions.rs`, the
   types of its functions in `query::functions::extension_call`, and its operators in
   `query::extension_binary`.
-- **Triggers and PL/pgSQL**: triggers and the PL/pgSQL functions they call, when the functions are
-  defined in the schema files. Functions in C or from elsewhere are out of scope.
 - **PostgreSQL versions**: pgc follows PostgreSQL 18. Later: a target version, for syntax and for
   what migrations may use.
 - **Safer migrations**, the rest: `pgc lint` rules for hand-written migrations, with the same

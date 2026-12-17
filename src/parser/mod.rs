@@ -96,6 +96,23 @@ pub(crate) fn parse_with_roles(source: &str) -> Result<(Vec<Statement>, Vec<Toke
     Ok((statements, parser.tokens, parser.roles))
 }
 
+/// One statement that is all of `source`, without a `;`: the SQL in
+/// PL/pgSQL bodies.
+pub(crate) fn parse_one_statement(source: &str) -> Result<Statement> {
+    let mut parser = Parser::new(source)?;
+    let statement = parser.parse_statement()?;
+    parser.expect_end()?;
+    Ok(statement)
+}
+
+/// One data type that is all of `source`: PL/pgSQL declarations.
+pub(crate) fn parse_one_type(source: &str) -> Result<DataType> {
+    let mut parser = Parser::new(source)?;
+    let data_type = parser.parse_data_type()?;
+    parser.expect_end()?;
+    Ok(data_type)
+}
+
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Result<Self> {
         let tokens = tokenize(source)?;
@@ -394,6 +411,10 @@ impl<'a> Parser<'a> {
 
     fn fail<V>(&self, kind: ErrorKind, message: impl Into<String>) -> Result<V> {
         Err(ParseError::new(kind, message, self.source, self.start()))
+    }
+
+    fn expect_end(&self) -> Result<()> {
+        if self.at(T::Eof) { Ok(()) } else { self.unexpected("end of input") }
     }
 
     fn unexpected<V>(&self, expected: &str) -> Result<V> {

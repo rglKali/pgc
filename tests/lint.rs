@@ -115,3 +115,97 @@ fn every_rule_is_explained() {
         assert!(rule.explanation.len() > 80, "{} needs an explanation", rule.name);
     }
 }
+
+/// The `plpgsql` findings in a script: each message, and the text it
+/// points at.
+fn plpgsql(sql: &str) -> Vec<(String, String)> {
+    let found = lint(&[sql], &Options { ignore: vec!["primary-key".into()], ..Options::default() });
+    found
+        .into_iter()
+        .next()
+        .unwrap()
+        .unwrap()
+        .into_iter()
+        .filter(|d| d.rule == "plpgsql")
+        .map(|d| (d.message, sql[d.span.start..d.span.end].to_string()))
+        .collect()
+}
+
+/// Every PL/pgSQL statement, checked against PostgreSQL 18, which creates
+/// and runs it.
+#[test]
+fn plpgsql_that_works_is_left_alone() {
+    assert_eq!(plpgsql(include_str!("plpgsql/valid.sql")), []);
+}
+
+#[test]
+fn plpgsql_that_cannot_work() {
+    let table =
+        "create table accounts (id bigint primary key, name text not null, balance numeric not null);\n";
+    let cases = [
+        (
+            "create function f() returns trigger language plpgsql as $$ begin new.updated_at := now(); return new; end $$;
+             create trigger t before update on accounts for each row execute function f();",
+            "in f(): record new has no field updated_at, a row of public.accounts",
+            "new.updated_at",
+        ),
+        (
+            "create function f() returns numeric language plpgsql as $$ begin return (select balanse from accounts); end $$;",
+            "in f(): column balanse does not exist; did you mean balance?",
+            "balanse",
+        ),
+        (
+            "create function f() returns text language plpgsql as $$ declare name text; begin select name into name from accounts; return name; end $$;",
+            "in f(): name is ambiguous: it is both a column and a variable; qualify the column with its table, or rename the variable",
+            "name",
+        ),
+        (
+            "create function f() returns void language plpgsql as $$ begin raise notice 'two % and %', 1; end $$;",
+            "in f(): too few values for RAISE: its message has 2 %, and 1 value follows it",
+            "'two % and %'",
+        ),
+        (
+            "create function f() returns void language plpgsql as $$ begin totl := 1; end $$;",
+            "in f(): totl is not a known variable",
+            "totl",
+        ),
+        (
+            "create function f() returns void language plpgsql as $$ begin if true then null; end; end $$;",
+            "in f(): expected IF, found `;`",
+            ";",
+        ),
+        (
+            "create function f() returns void language plpgsql as $$ begin delete from acounts; end $$;",
+            "in f(): relation acounts does not exist; did you mean accounts?",
+            "acounts",
+        ),
+        (
+            "create function f() returns text language plpgsql as $$ declare r record; begin select id, name into r from accounts; return r.nam; end $$;",
+            "in f(): record r has no field nam; did you mean name?",
+            "r.nam",
+        ),
+        (
+            "create function f() returns void language plpgsql as 'begin delete from acounts where name = ''x''; end';",
+            "in f(): relation acounts does not exist; did you mean accounts?",
+            "acounts",
+        ),
+    ];
+    for (function, message, at) in cases {
+        let sql = format!("{table}{function}");
+        assert_eq!(plpgsql(&sql), [(message.to_string(), at.to_string())], "{function}");
+    }
+}
+
+#[test]
+fn plpgsql_transition_tables_and_noqa() {
+    let sql = "create table t (id bigint primary key, n int);
+create function f() returns trigger language plpgsql as $$
+begin
+    perform sum(n) from inserted;
+    perform nothing from t; -- noqa: plpgsql
+    return null;
+end
+$$;
+create trigger tr after insert on t referencing new table as inserted for each statement execute function f();";
+    assert_eq!(plpgsql(sql), []);
+}

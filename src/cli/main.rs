@@ -325,6 +325,10 @@ the files and directories given:
   - schema choices to avoid: timestamp without time zone, varchar(n), json,
     serial, money, 4-byte keys, tables without a primary key, foreign keys no
     index starts with
+  - PL/pgSQL functions that cannot work: bad syntax, a column, table or field
+    of `new` that does not exist, a variable that is also a column, a RAISE
+    with the wrong number of values. PostgreSQL finds these only when the
+    function runs.
   - aliases without AS or never used, and names that need or have needless quotes
 
 `pgc lint --rules` lists the rules, `pgc lint --explain RULE` says why one
