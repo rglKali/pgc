@@ -22,7 +22,7 @@ fn text(bytes: &[u8]) -> String {
 
 #[test]
 fn schema_errors_show_the_source() {
-    let output = pgc(&["schema"], "CREATE TABLE t (a int);\nCREATE TABLE t (b int);\n");
+    let output = pgc(&["schema", "show", "-"], "CREATE TABLE t (a int);\nCREATE TABLE t (b int);\n");
     assert!(!output.status.success());
     assert_eq!(
         text(&output.stderr),
@@ -42,8 +42,10 @@ fn parse_errors_show_the_source() {
 
 #[test]
 fn schema_summarises_and_counts_what_it_ignored() {
-    let output =
-        pgc(&["schema"], "CREATE TABLE users (id serial PRIMARY KEY);\nGRANT SELECT ON users TO public;\n");
+    let output = pgc(
+        &["schema", "show", "-"],
+        "CREATE TABLE users (id serial PRIMARY KEY);\nGRANT SELECT ON users TO public;\n",
+    );
     assert!(output.status.success());
     assert_eq!(
         text(&output.stdout),
@@ -63,7 +65,7 @@ fn schema_reads_directories_in_name_order() {
     std::fs::write(dir.join("a.sql"), "CREATE TABLE t (a int);").unwrap();
     std::fs::write(dir.join("b/c.sql"), "ALTER TABLE t ADD COLUMN b text;").unwrap();
     std::fs::write(dir.join("notes.txt"), "not sql").unwrap();
-    let output = pgc(&["schema", "--sql", dir.to_str().unwrap()], "");
+    let output = pgc(&["schema", "show", "--sql", dir.to_str().unwrap()], "");
     std::fs::remove_dir_all(&dir).unwrap();
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(text(&output.stdout), "CREATE TABLE public.t (\n    a integer,\n    b text\n);\n");
@@ -72,7 +74,7 @@ fn schema_reads_directories_in_name_order() {
 #[test]
 fn psql_commands_from_pg_dump_are_skipped() {
     let dump = "\\restrict abc\nCREATE TABLE t (a int);\n\\unrestrict abc\nCREATE TABLE t (b int);\n";
-    let output = pgc(&["schema"], dump);
+    let output = pgc(&["schema", "show", "-"], dump);
     // The error is on the right line, so the commands kept their lines.
     assert!(text(&output.stderr).contains("<stdin>:4:14"), "{}", text(&output.stderr));
 }

@@ -45,7 +45,7 @@ fn find_sql_files(dir: &Path, out: &mut Vec<PathBuf>) -> io::Result<()> {
     Ok(())
 }
 
-fn read(path: &Path) -> io::Result<Source> {
+pub fn read(path: &Path) -> io::Result<Source> {
     let (name, text) = if path == Path::new("-") {
         let mut text = String::new();
         io::stdin().read_to_string(&mut text)?;

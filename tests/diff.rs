@@ -1,0 +1,187 @@
+//! Migrations between schemas: running the migration on the old schema must
+//! give exactly the new one.
+
+use pgc::schema::{Catalog, Migration};
+
+fn catalog(sql: &str) -> Catalog {
+    let mut catalog = Catalog::new();
+    for statement in pgc::parse(sql).unwrap() {
+        if let Err(error) = catalog.apply(&statement) {
+            panic!("{error} in: {}", &sql[error.span.start..error.span.end]);
+        }
+    }
+    catalog
+}
+
+/// The migration from `old` to `new`, checked to arrive at `new`, and to
+/// leave nothing to do afterwards.
+fn migrate(old: &str, new: &str) -> Migration {
+    let (before, after) = (catalog(old), catalog(new));
+    let migration = before.diff(&after);
+    let sql = migration.to_sql();
+    let mut migrated = before.clone();
+    for statement in pgc::parse(&sql).unwrap_or_else(|e| panic!("{e:?} in:\n{sql}")) {
+        if let Err(error) = migrated.apply(&statement) {
+            panic!("{error} in:\n{sql}");
+        }
+    }
+    let rest = migrated.diff(&after);
+    assert!(
+        rest.statements.is_empty(),
+        "after:\n{sql}\nstill to do:\n{}\nmodel says:\n{}\nwanted:\n{}",
+        rest.to_sql(),
+        migrated.to_sql(),
+        after.to_sql()
+    );
+    assert!(migrated == after, "migrated:\n{}\nwanted:\n{}", migrated.to_sql(), after.to_sql());
+    migration
+}
+
+#[test]
+fn no_changes_no_migration() {
+    let sql = "CREATE TABLE t (id int PRIMARY KEY, name text NOT NULL); CREATE INDEX ON t (name);";
+    assert!(migrate(sql, sql).is_empty());
+    // Spelling and order do not matter.
+    let other = "CREATE TABLE public.t (name TEXT NOT NULL, id INTEGER, CONSTRAINT t_pkey PRIMARY KEY (id));
+                 CREATE INDEX t_name_idx ON t USING btree (name);";
+    let other = other.replace("(name TEXT NOT NULL, id INTEGER", "(id INTEGER, name TEXT NOT NULL");
+    assert!(migrate(sql, &other).is_empty());
+}
+
+#[test]
+fn creates_and_drops_whole_objects() {
+    let migration = migrate(
+        "CREATE TABLE gone (id int); CREATE TYPE mood AS ENUM ('a');",
+        "CREATE SCHEMA app; CREATE TYPE app.status AS ENUM ('on', 'off');
+         CREATE TABLE app.t (id serial PRIMARY KEY, s app.status DEFAULT 'on');
+         CREATE VIEW app.v AS SELECT id FROM app.t;
+         CREATE FUNCTION app.f() RETURNS int LANGUAGE sql AS 'SELECT 1';",
+    );
+    let sql = migration.to_sql();
+    assert!(
+        sql.starts_with(
+            "SET check_function_bodies = false;\nDROP TYPE public.mood;\nDROP TABLE public.gone;\n"
+        ),
+        "{sql}"
+    );
+    assert!(migration.warnings.iter().any(|w| w.contains("drops table public.gone")));
+}
+
+#[test]
+fn columns() {
+    let migration = migrate(
+        "CREATE TABLE t (id int PRIMARY KEY, a text, b int NOT NULL DEFAULT 1, c int, old_name text);",
+        "CREATE TABLE t (id bigint PRIMARY KEY, a text NOT NULL DEFAULT '', b int, c int GENERATED ALWAYS AS IDENTITY,
+           new_name text, d int CHECK (d > 0) REFERENCES t);",
+    );
+    let warnings = migration.warnings.join("\n");
+    assert!(warnings.contains("drops column public.t.old_name"), "{warnings}");
+    assert!(warnings.contains("looks renamed to new_name"), "{warnings}");
+    assert!(warnings.contains("changes the type of public.t.id"), "{warnings}");
+}
+
+#[test]
+fn constraints_and_indexes() {
+    migrate(
+        "CREATE TABLE p (id int PRIMARY KEY, code text UNIQUE);
+         CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES p, x int CHECK (x > 0), y int);
+         CREATE INDEX t_y ON t (y); CREATE INDEX t_x ON t (x);",
+        "CREATE TABLE p (id int PRIMARY KEY, code text);
+         CREATE TABLE t (id int PRIMARY KEY, p int REFERENCES p ON DELETE CASCADE, x int CHECK (x > 1), y int,
+           UNIQUE (x, y));
+         CREATE INDEX t_y ON t (y DESC); CREATE INDEX t_z ON t (x, y) WHERE y > 0;
+         COMMENT ON CONSTRAINT t_x_check ON t IS 'positive';",
+    );
+}
+
+#[test]
+fn types_and_domains() {
+    migrate(
+        "CREATE TYPE e AS ENUM ('b', 'd'); CREATE TYPE c AS (x int, y int);
+         CREATE DOMAIN pos AS int CHECK (VALUE > 0);",
+        "CREATE TYPE e AS ENUM ('a', 'b', 'c', 'd', 'e'); CREATE TYPE c AS (x bigint, z text);
+         CREATE DOMAIN pos AS int NOT NULL DEFAULT 1 CONSTRAINT pos_check CHECK (VALUE >= 1);
+         CREATE TABLE t (e e, c c, p pos);",
+    );
+    // Reordering cannot be done with ALTER TYPE.
+    let migration =
+        catalog("CREATE TYPE e AS ENUM ('a', 'b');").diff(&catalog("CREATE TYPE e AS ENUM ('b', 'a');"));
+    assert!(migration.statements.is_empty());
+    assert!(migration.warnings.iter().any(|w| w.contains("Write this change by hand")));
+}
+
+#[test]
+fn views_follow_what_they_use() {
+    let migration = migrate(
+        "CREATE TABLE t (id int, a int, b text);
+         CREATE VIEW v1 AS SELECT id, a FROM t;
+         CREATE VIEW v2 AS SELECT id FROM v1;
+         CREATE VIEW other AS SELECT 1 AS one;",
+        "CREATE TABLE t (id int, a bigint, b text);
+         CREATE VIEW v1 AS SELECT id, a FROM t;
+         CREATE VIEW v2 AS SELECT id FROM v1;
+         CREATE VIEW other AS SELECT 1 AS one;",
+    );
+    let sql = migration.to_sql();
+    // Views that use the column are dropped first and created afterwards.
+    assert!(sql.starts_with("DROP VIEW public.v2;\nDROP VIEW public.v1;\n"), "{sql}");
+    assert!(!sql.contains("other"), "{sql}");
+}
+
+#[test]
+fn functions_triggers_policies() {
+    migrate(
+        "CREATE TABLE t (id int, owner text);
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN RETURN NEW; END';
+         CREATE FUNCTION g(x int) RETURNS int LANGUAGE sql AS 'SELECT x';
+         CREATE TRIGGER tr BEFORE INSERT ON t FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE POLICY p ON t USING (owner = current_user);",
+        "CREATE TABLE t (id int, owner text);
+         ALTER TABLE t ENABLE ROW LEVEL SECURITY;
+         CREATE FUNCTION f() RETURNS trigger LANGUAGE plpgsql AS 'BEGIN NEW.id := 1; RETURN NEW; END';
+         CREATE FUNCTION g(x int) RETURNS bigint LANGUAGE sql AS 'SELECT x::bigint';
+         CREATE TRIGGER tr BEFORE INSERT OR UPDATE ON t FOR EACH ROW EXECUTE FUNCTION f();
+         CREATE POLICY p ON t USING (owner = session_user);",
+    );
+}
+
+#[test]
+fn partitions_and_sequences() {
+    migrate(
+        "CREATE TABLE m (at date, v int) PARTITION BY RANGE (at);
+         CREATE TABLE m_2025 PARTITION OF m FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+         CREATE SEQUENCE s INCREMENT 2;",
+        "CREATE TABLE m (at date, v int, w int) PARTITION BY RANGE (at);
+         CREATE TABLE m_2025 PARTITION OF m FOR VALUES FROM ('2025-01-01') TO ('2026-01-01');
+         CREATE TABLE m_2026 PARTITION OF m FOR VALUES FROM ('2026-01-01') TO ('2027-01-01');
+         CREATE INDEX ON m (v);
+         CREATE SEQUENCE s INCREMENT 5 CACHE 10;",
+    );
+}
+
+#[test]
+fn not_null_constraints() {
+    migrate(
+        "CREATE TABLE t (a int NOT NULL, b int CONSTRAINT b_set NOT NULL, c int, d int NOT NULL, e int);
+         ALTER TABLE t ADD CONSTRAINT e_nn NOT NULL e NOT VALID;",
+        "CREATE TABLE t (a int CONSTRAINT a_named NOT NULL, b int NOT NULL, c int CONSTRAINT c_set NOT NULL, d int,
+           e int CONSTRAINT e_nn NOT NULL);
+         COMMENT ON CONSTRAINT a_named ON t IS 'named';",
+    );
+    migrate(
+        "CREATE TABLE t (a int NOT NULL, b int);",
+        "CREATE TABLE t (a int, b int);
+         ALTER TABLE t ADD CONSTRAINT a_nn NOT NULL a NOT VALID, ADD CONSTRAINT b_nn NOT NULL b NOT VALID;",
+    );
+}
+
+#[test]
+fn logged_and_unlogged_sequences() {
+    migrate(
+        "CREATE SEQUENCE s; CREATE UNLOGGED SEQUENCE u;
+         CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY, b int);",
+        "CREATE UNLOGGED SEQUENCE s INCREMENT 2; CREATE SEQUENCE u;
+         CREATE TABLE t (a int GENERATED ALWAYS AS IDENTITY (INCREMENT 3), b int GENERATED BY DEFAULT AS IDENTITY);
+         ALTER SEQUENCE t_a_seq SET UNLOGGED;",
+    );
+}

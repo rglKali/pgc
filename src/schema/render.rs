@@ -18,7 +18,9 @@ use crate::ast::{
 impl Catalog {
     /// DDL that creates the schema, in a working order.
     pub fn to_statements(&self) -> Vec<Statement> {
-        Renderer::default().render(self)
+        let mut renderer = Renderer::default();
+        renderer.add(self, &|_| true);
+        renderer.finish()
     }
 
     /// The schema as SQL, one statement per line or block.
@@ -28,20 +30,40 @@ impl Catalog {
 }
 
 /// A statement, and the search path it needs, if it has expressions.
-type Item = (Option<Vec<String>>, StatementKind);
+pub(super) type Item = (Option<Vec<String>>, StatementKind);
 
+/// An object that can be rendered on its own, with what belongs to it:
+/// a table comes with its constraints, triggers, policies and comments.
+#[derive(Debug, Clone, Copy)]
+pub(super) enum ObjectId<'a> {
+    Extension(&'a str),
+    Schema(&'a str),
+    Type(&'a QualifiedName),
+    /// The schema and the signature.
+    Function(&'a str, &'a str),
+    Sequence(&'a QualifiedName),
+    Table(&'a QualifiedName),
+    View(&'a QualifiedName),
+    Index(&'a QualifiedName),
+}
+
+/// Statements sorted into the sections they are written in.
 #[derive(Default)]
-struct Renderer {
+pub(super) struct Renderer {
+    /// Statements that come before everything, such as drops in a migration.
+    pub(super) first: Vec<Item>,
+    /// Whether function bodies are created, which need checks turned off.
+    functions: bool,
     /// Statements with their sort key: creation order, then a tie breaker.
-    created: Vec<((u64, u8), Item)>,
-    foreign_keys: Vec<Item>,
+    pub(super) created: Vec<((u64, u8), Item)>,
+    pub(super) foreign_keys: Vec<Item>,
     attachments: Vec<Item>,
     /// `NOT NULL ... NOT VALID`, which must come after partitions are attached.
     not_valid: Vec<Item>,
     /// Which triggers fire, once partitions have their parent's triggers.
-    trigger_states: Vec<Item>,
-    later: Vec<Item>,
-    comments: Vec<Item>,
+    pub(super) trigger_states: Vec<Item>,
+    pub(super) later: Vec<Item>,
+    pub(super) comments: Vec<Item>,
 }
 
 fn set_search_path(path: &[String]) -> StatementKind {
@@ -52,11 +74,11 @@ fn set_search_path(path: &[String]) -> StatementKind {
     StatementKind::Set(SetVariable { local: false, name: ObjectName(vec![ident("search_path")]), values })
 }
 
-fn statement(kind: StatementKind) -> Statement {
+pub(super) fn statement(kind: StatementKind) -> Statement {
     Statement { kind, span: Span::default() }
 }
 
-fn alter_table(name: &QualifiedName, only: bool, action: AlterTableAction) -> StatementKind {
+pub(super) fn alter_table(name: &QualifiedName, only: bool, action: AlterTableAction) -> StatementKind {
     StatementKind::AlterTable(AlterTable {
         kind: ObjectKind::Table,
         if_exists: false,
@@ -66,13 +88,14 @@ fn alter_table(name: &QualifiedName, only: bool, action: AlterTableAction) -> St
     })
 }
 
-fn column_constraint(kind: ColumnConstraintKind) -> ColumnConstraint {
+pub(super) fn column_constraint(kind: ColumnConstraintKind) -> ColumnConstraint {
     ColumnConstraint { name: None, kind, attributes: ConstraintAttributes::default() }
 }
 
 impl Renderer {
-    fn render(mut self, catalog: &Catalog) -> Vec<Statement> {
-        for extension in catalog.extensions.values() {
+    /// Adds the objects that `select` picks, from all of `catalog`.
+    pub(super) fn add(&mut self, catalog: &Catalog, select: &dyn Fn(ObjectId) -> bool) {
+        for extension in catalog.extensions.values().filter(|e| select(ObjectId::Extension(&e.name))) {
             let create = CreateExtension {
                 if_not_exists: false,
                 name: ident(&extension.name),
@@ -84,7 +107,7 @@ impl Renderer {
             self.comment(ObjectKind::Extension, ObjectName(vec![ident(&extension.name)]), &extension.comment);
         }
         for schema in catalog.schemas.values() {
-            if schema.name != "public" {
+            if schema.name != "public" && select(ObjectId::Schema(&schema.name)) {
                 let create = CreateSchema {
                     if_not_exists: false,
                     name: Some(ident(&schema.name)),
@@ -93,53 +116,26 @@ impl Renderer {
                 };
                 self.created.push(((schema.order.0, 0), (None, StatementKind::CreateSchema(create))));
             }
-            self.comment(ObjectKind::Schema, ObjectName(vec![ident(&schema.name)]), &schema.comment);
-            for user_type in schema.types.values() {
+            if select(ObjectId::Schema(&schema.name)) {
+                self.comment(ObjectKind::Schema, ObjectName(vec![ident(&schema.name)]), &schema.comment);
+            }
+            for user_type in schema.types.values().filter(|t| select(ObjectId::Type(&t.name))) {
                 self.user_type(user_type);
             }
-            for function in schema.functions.values() {
-                let mut definition = function.definition.clone();
-                for param in &mut definition.params {
-                    param.data_type = display_type(&param.data_type);
-                }
-                definition.returns = match definition.returns {
-                    Some(FunctionReturns::Type(t)) => Some(FunctionReturns::Type(display_type(&t))),
-                    Some(FunctionReturns::Table(columns)) => Some(FunctionReturns::Table(
-                        columns.into_iter().map(|(name, t)| (name, display_type(&t))).collect(),
-                    )),
-                    None => None,
-                };
-                self.created.push((
-                    (function.order.0, 1),
-                    (Some(function.search_path.clone()), StatementKind::CreateFunction(Box::new(definition))),
-                ));
-                if function.comment.is_some() {
-                    let signature = RoutineSignature {
-                        name: function.definition.name.clone(),
-                        params: Some(function.definition.params.clone()),
-                    };
-                    let kind = if function.definition.procedure {
-                        ObjectKind::Procedure
-                    } else {
-                        ObjectKind::Function
-                    };
-                    let object = ObjectRef::Routine { kind, signature };
-                    self.comments.push((
-                        None,
-                        StatementKind::Comment(Comment { object, text: function.comment.clone() }),
-                    ));
-                }
+            let functions = schema.functions.values();
+            for function in functions.filter(|f| select(ObjectId::Function(&schema.name, &f.signature))) {
+                self.function(function, false);
             }
-            for sequence in schema.sequences.values() {
+            for sequence in schema.sequences.values().filter(|s| select(ObjectId::Sequence(&s.name))) {
                 self.sequence(catalog, sequence);
             }
-            for table in schema.tables.values() {
+            for table in schema.tables.values().filter(|t| select(ObjectId::Table(&t.name))) {
                 self.table(catalog, table);
             }
-            for view in schema.views.values() {
+            for view in schema.views.values().filter(|v| select(ObjectId::View(&v.name))) {
                 self.view(view);
             }
-            for index in schema.indexes.values() {
+            for index in schema.indexes.values().filter(|i| select(ObjectId::Index(&i.name))) {
                 self.created.push((
                     (index.order.0, 3),
                     (
@@ -150,10 +146,16 @@ impl Renderer {
                 self.comment(ObjectKind::Index, object_name(&index.name), &index.comment);
             }
         }
+    }
 
+    /// The statements, in the order they can run in.
+    pub(super) fn finish(mut self) -> Vec<Statement> {
         self.created.sort_by_key(|(key, _)| *key);
         let created = self.created.into_iter().map(|(_, item)| item);
-        let all = created
+        let all = self
+            .first
+            .into_iter()
+            .chain(created)
             .chain(self.attachments)
             .chain(self.not_valid)
             .chain(self.foreign_keys)
@@ -166,7 +168,7 @@ impl Renderer {
         let mut statements = Vec::new();
         // Function bodies can use objects created after them, as `pg_dump`
         // knows too.
-        if catalog.schemas.values().any(|schema| !schema.functions.is_empty()) {
+        if self.functions {
             let values = vec![Literal::String("false".into())];
             let name = ObjectName(vec![ident("check_function_bodies")]);
             statements.push(statement(StatementKind::Set(SetVariable { local: false, name, values })));
@@ -183,14 +185,38 @@ impl Renderer {
         statements
     }
 
-    fn comment(&mut self, kind: ObjectKind, name: ObjectName, text: &Option<String>) {
+    /// `CREATE [OR REPLACE] FUNCTION`, with its comment.
+    pub(super) fn function(&mut self, function: &Function, or_replace: bool) {
+        self.functions = true;
+        let mut definition = function.definition.clone();
+        definition.or_replace = or_replace;
+        for param in &mut definition.params {
+            param.data_type = display_type(&param.data_type);
+        }
+        definition.returns = match definition.returns {
+            Some(FunctionReturns::Type(t)) => Some(FunctionReturns::Type(display_type(&t))),
+            Some(FunctionReturns::Table(columns)) => Some(FunctionReturns::Table(
+                columns.into_iter().map(|(name, t)| (name, display_type(&t))).collect(),
+            )),
+            None => None,
+        };
+        let item = (Some(function.search_path.clone()), StatementKind::CreateFunction(Box::new(definition)));
+        self.created.push(((function.order.0, 1), item));
+        if function.comment.is_some() {
+            let object = routine_ref(function);
+            self.comments
+                .push((None, StatementKind::Comment(Comment { object, text: function.comment.clone() })));
+        }
+    }
+
+    pub(super) fn comment(&mut self, kind: ObjectKind, name: ObjectName, text: &Option<String>) {
         if text.is_some() {
             let object = ObjectRef::Named { kind, name };
             self.comments.push((None, StatementKind::Comment(Comment { object, text: text.clone() })));
         }
     }
 
-    fn on_table_comment(
+    pub(super) fn on_table_comment(
         &mut self,
         kind: ObjectKind,
         name: &str,
@@ -203,7 +229,7 @@ impl Renderer {
         }
     }
 
-    fn user_type(&mut self, user_type: &UserType) {
+    pub(super) fn user_type(&mut self, user_type: &UserType) {
         let name = object_name(&user_type.name);
         let definition = match &user_type.kind {
             TypeKind::Enum(labels) => TypeDefinition::Enum(labels.clone()),
@@ -272,7 +298,7 @@ impl Renderer {
         self.comment(ObjectKind::Type, name, &user_type.comment);
     }
 
-    fn sequence(&mut self, catalog: &Catalog, sequence: &Sequence) {
+    pub(super) fn sequence(&mut self, catalog: &Catalog, sequence: &Sequence) {
         let create = CreateSequence {
             persistence: if sequence.options.unlogged {
                 Persistence::Unlogged
@@ -304,7 +330,7 @@ impl Renderer {
         self.comment(ObjectKind::Sequence, object_name(&sequence.name), &sequence.comment);
     }
 
-    fn table(&mut self, catalog: &Catalog, table: &Table) {
+    pub(super) fn table(&mut self, catalog: &Catalog, table: &Table) {
         let parent = table.partition_of.as_ref().and_then(|(parent, bound)| {
             let parent_table = catalog.table(&parent.schema, &parent.name)?;
             Some((parent_table, bound))
@@ -471,7 +497,7 @@ impl Renderer {
     }
 
     /// Planner settings of a column, which `ALTER TABLE` sets.
-    fn column_settings(&mut self, table: &Table, column: &Column) {
+    pub(super) fn column_settings(&mut self, table: &Table, column: &Column) {
         let mut actions = Vec::new();
         if let Some(target) = column.statistics {
             actions.push(AlterColumnAction::SetStatistics(Some(target)));
@@ -506,7 +532,7 @@ impl Renderer {
         }
     }
 
-    fn view(&mut self, view: &View) {
+    pub(super) fn view(&mut self, view: &View) {
         let name = object_name(&view.name);
         let columns = view.columns.iter().map(|c| ident(c)).collect();
         let kind = if view.materialized {
@@ -542,7 +568,7 @@ impl Renderer {
 
 /// A column definition, or for a partition column, only what differs from
 /// the parent's column, if anything.
-fn column_def(table: &Table, column: &Column, inherited: Option<&Column>) -> Option<ColumnDef> {
+pub(super) fn column_def(table: &Table, column: &Column, inherited: Option<&Column>) -> Option<ColumnDef> {
     let mut constraints = Vec::new();
     let not_null = column.not_null && !column.not_null_not_valid;
     // A parent's `NOT VALID` constraint is added after its partitions.
@@ -562,15 +588,7 @@ fn column_def(table: &Table, column: &Column, inherited: Option<&Column>) -> Opt
         }));
     }
     if let Some(identity) = &column.identity {
-        let mut options = sequence_options(&identity.options);
-        options.retain(|option| !matches!(option, SequenceOption::As(_)));
-        if identity.options.unlogged != (table.persistence == Persistence::Unlogged) {
-            options.push(SequenceOption::Logged(!identity.options.unlogged));
-        }
-        let default_name = names::choose_name(&table.name.name, Some(&column.name), "seq", |_| false);
-        if identity.sequence != QualifiedName::new(table.name.schema.clone(), default_name) {
-            options.insert(0, SequenceOption::SequenceName(object_name(&identity.sequence)));
-        }
+        let options = identity_options(table, column, identity);
         constraints
             .push(column_constraint(ColumnConstraintKind::Identity { always: identity.always, options }));
     }
@@ -619,7 +637,7 @@ pub(super) fn display_type(data_type: &DataType) -> DataType {
 }
 
 /// The options that differ from the defaults for the sequence's type.
-fn sequence_options(options: &SequenceOptions) -> Vec<SequenceOption> {
+pub(super) fn sequence_options(options: &SequenceOptions) -> Vec<SequenceOption> {
     let defaults = SequenceOptions::defaults(&options.data_type, options.increment);
     let mut out = Vec::new();
     if options.data_type != "int8" {
@@ -653,4 +671,33 @@ fn sequence_options(options: &SequenceOptions) -> Vec<SequenceOption> {
         out.push(SequenceOption::Cycle(true));
     }
     out
+}
+
+/// The options of an identity column's sequence that differ from what
+/// PostgreSQL would choose.
+pub(super) fn identity_options(table: &Table, column: &Column, identity: &Identity) -> Vec<SequenceOption> {
+    let mut options = sequence_options(&identity.options);
+    options.retain(|option| !matches!(option, SequenceOption::As(_)));
+    if identity.options.unlogged != (table.persistence == Persistence::Unlogged) {
+        options.push(SequenceOption::Logged(!identity.options.unlogged));
+    }
+    let default_name = names::choose_name(&table.name.name, Some(&column.name), "seq", |_| false);
+    if identity.sequence != QualifiedName::new(table.name.schema.clone(), default_name) {
+        options.insert(0, SequenceOption::SequenceName(object_name(&identity.sequence)));
+    }
+    options
+}
+
+/// The function, as `DROP` and `COMMENT` name it.
+pub(super) fn routine_ref(function: &Function) -> ObjectRef {
+    let mut params = function.definition.params.clone();
+    for param in &mut params {
+        param.default = None;
+        param.data_type = display_type(&param.data_type);
+    }
+    let kind = if function.definition.procedure { ObjectKind::Procedure } else { ObjectKind::Function };
+    ObjectRef::Routine {
+        kind,
+        signature: RoutineSignature { name: function.definition.name.clone(), params: Some(params) },
+    }
 }

@@ -1494,6 +1494,23 @@ impl Applier<'_> {
                 .iter()
                 .try_for_each(|action| self.alter_constraint_index(&table, &constraint, action));
         }
+        // `ALTER SEQUENCE ... SET [UN]LOGGED` on the sequence of an identity column.
+        if alter.kind == ObjectKind::Sequence
+            && self.find(&alter.name, |s| &s.sequences).is_none()
+            && let [AlterTableAction::SetLogged(logged)] = &alter.actions[..]
+            && let Ok(name) = self.new_name(&alter.name)
+        {
+            let identity = self.catalog.schemas[&name.schema].tables.iter().find_map(|(table, t)| {
+                let index =
+                    t.columns.iter().position(|c| c.identity.as_ref().is_some_and(|i| i.sequence == name))?;
+                Some((QualifiedName::new(name.schema.clone(), table.clone()), index))
+            });
+            if let Some((table, index)) = identity {
+                let column = &mut self.catalog.table_mut(&table).columns[index];
+                column.identity.as_mut().expect("found by its identity").options.unlogged = !logged;
+                return Ok(());
+            }
+        }
         let found = match alter.kind {
             ObjectKind::Table => self.find(&alter.name, |s| &s.tables),
             ObjectKind::View | ObjectKind::MaterializedView => self.find(&alter.name, |s| &s.views),
@@ -1542,7 +1559,7 @@ impl Applier<'_> {
                 AlterTableAction::DetachPartition { partition, .. } => {
                     let child = self.require(partition, "table", |s| &s.tables)?;
                     self.catalog.table_mut(&child).partition_of = None;
-                    return Ok(());
+                    return self.keep_after_detach(&name, &child);
                 }
                 _ => {}
             }
@@ -1562,6 +1579,60 @@ impl Applier<'_> {
             self.recurse(&name, &alter.actions)?;
         }
         self.warn_about_views(&name, &alter.actions);
+        Ok(())
+    }
+
+    /// What a partition keeps of its parent's when detached: CHECK constraints
+    /// and foreign keys by their names, keys and indexes as its own, named
+    /// as PostgreSQL names them for the partition.
+    fn keep_after_detach(&mut self, parent: &QualifiedName, child: &QualifiedName) -> R<()> {
+        let parent_table = self.table(parent).clone();
+        let only = |action| {
+            StatementKind::AlterTable(ast::AlterTable {
+                kind: ObjectKind::Table,
+                if_exists: false,
+                only: true,
+                name: object_name(child),
+                actions: vec![action],
+            })
+        };
+        for constraint in &parent_table.constraints {
+            let child_table = self.table(child);
+            if child_table.constraints.iter().any(|c| c.kind == constraint.kind) {
+                continue;
+            }
+            let name = match constraint.kind {
+                TableConstraintKind::Check(_) if constraint.attributes.no_inherit => continue,
+                TableConstraintKind::Check(_) | TableConstraintKind::ForeignKey { .. } => {
+                    if child_table.constraints.iter().any(|c| c.name == constraint.name) {
+                        None
+                    } else {
+                        Some(ident(&constraint.name))
+                    }
+                }
+                _ => None,
+            };
+            let element = ast::TableConstraint {
+                name,
+                kind: constraint.kind.clone(),
+                attributes: constraint.attributes.clone(),
+            };
+            self.statement(&only(AlterTableAction::AddConstraint(Box::new(element))))?;
+        }
+        let indexes: Vec<ast::CreateIndex> = self.catalog.schemas[&parent.schema]
+            .indexes
+            .values()
+            .filter(|index| index.table == *parent)
+            .map(|index| ast::CreateIndex {
+                name: None,
+                table: object_name(child),
+                only: false,
+                ..index.definition.clone()
+            })
+            .collect();
+        for index in indexes {
+            self.create_index(&index)?;
+        }
         Ok(())
     }
 
@@ -1884,14 +1955,21 @@ impl Applier<'_> {
             }
             AlterTableAction::RenameConstraint { from, to } => {
                 let new = truncate(&to.name);
-                if table.constraints.iter().any(|c| c.name == new) {
+                let old = truncate(&from.name);
+                let not_null_named = |table: &Table, name: &str| {
+                    table.columns.iter().position(|c| table.not_null_name(c).as_deref() == Some(name))
+                };
+                if table.constraints.iter().any(|c| c.name == new) || not_null_named(table, &new).is_some() {
                     return self.err_at(to.span, format!("constraint {to} already exists"));
                 }
-                let Some(constraint) = table.constraints.iter_mut().find(|c| c.name == truncate(&from.name))
-                else {
+                if let Some(constraint) = table.constraints.iter_mut().find(|c| c.name == old) {
+                    constraint.name = new;
+                } else if let Some(index) = not_null_named(table, &old) {
+                    // PostgreSQL 18 names NOT NULL constraints too.
+                    table.columns[index].not_null_name = Some(new);
+                } else {
                     return self.err_at(from.span, format!("constraint {from} does not exist"));
-                };
-                constraint.name = new;
+                }
             }
             AlterTableAction::Inherit(parent) => {
                 let parent = self.require(parent, "table", |s| &s.tables)?;
@@ -2236,6 +2314,10 @@ impl Applier<'_> {
                     _ => return self.err("this action is not supported by the schema model"),
                 };
                 if set { set_parameters(target, parameters) } else { reset_parameters(target, parameters) }
+            }
+            AlterTableAction::SetLogged(logged) if kind == ObjectKind::Sequence => {
+                let sequence = self.catalog.schema_mut(schema).sequences.get_mut(&name.name).unwrap();
+                sequence.options.unlogged = !logged;
             }
             AlterTableAction::SetTablespace(tablespace) if kind == ObjectKind::Index => {
                 let index = self.catalog.schema_mut(schema).indexes.get_mut(&name.name).unwrap();

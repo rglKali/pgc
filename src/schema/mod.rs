@@ -19,11 +19,14 @@
 
 mod apply;
 mod builtin_types;
+mod diff;
 mod expr;
 mod names;
 mod render;
 
 use std::collections::BTreeMap;
+
+pub use diff::Migration;
 use std::fmt;
 
 use crate::ast::{

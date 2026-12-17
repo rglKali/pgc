@@ -82,6 +82,19 @@ impl Reporter {
         self.message("error", &error.to_string());
     }
 
+    pub fn error(&mut self, message: &str) {
+        self.message("error", message);
+    }
+
+    pub fn warn(&mut self, message: &str) {
+        self.message("warning", message);
+    }
+
+    /// Something that went well, or what to do next, on standard error.
+    pub fn info(&self, message: &str) {
+        eprintln!("{message}");
+    }
+
     pub fn parse_error(&mut self, source: &Source, error: &ParseError) {
         let span = Span { start: error.offset, end: error.offset };
         self.located(Level::Error, source, &error.message, span);
@@ -89,6 +102,10 @@ impl Reporter {
 
     pub fn schema_error(&mut self, source: &Source, error: &SchemaError) {
         self.located(Level::Error, source, &error.message, error.span);
+    }
+
+    pub fn error_at(&mut self, source: &Source, message: &str, span: Span) {
+        self.located(Level::Error, source, message, span);
     }
 
     pub fn warning(&mut self, source: &Source, message: &str, span: Span) {

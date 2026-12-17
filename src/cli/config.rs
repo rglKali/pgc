@@ -1,0 +1,171 @@
+//! Settings: command-line flags, then `PGC_*` environment variables, then
+//! `pgc.toml`, then defaults.
+
+use std::path::{Path, PathBuf};
+
+use serde::Deserialize;
+
+pub const FILE_NAME: &str = "pgc.toml";
+
+/// The contents of `pgc.toml`. Paths are relative to the file.
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct File {
+    #[serde(default)]
+    schema: SchemaFile,
+    #[serde(default)]
+    database: DatabaseFile,
+    #[serde(default)]
+    query: QueryFile,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct SchemaFile {
+    dir: Option<PathBuf>,
+    migrations: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct DatabaseFile {
+    url: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct QueryFile {
+    dir: Option<PathBuf>,
+    #[serde(default)]
+    go: GoFile,
+    #[serde(default)]
+    py: PyFile,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct GoFile {
+    out: Option<PathBuf>,
+    package: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct PyFile {
+    out: Option<PathBuf>,
+}
+
+/// Settings given on the command line, which win over everything else.
+#[derive(Default, Clone)]
+pub struct Overrides {
+    pub config: Option<PathBuf>,
+    pub schema: Option<PathBuf>,
+    pub migrations: Option<PathBuf>,
+    pub database_url: Option<String>,
+    pub queries: Option<PathBuf>,
+}
+
+/// The settings in force.
+pub struct Config {
+    /// The `pgc.toml` that was read, if any.
+    pub file: Option<PathBuf>,
+    /// The SQL files that describe the schema as it should be.
+    pub schema: PathBuf,
+    /// Migrations, one `.sql` file each, run in name order.
+    pub migrations: PathBuf,
+    pub database_url: Option<String>,
+    /// The `.sql` files of queries to generate code for.
+    pub queries: PathBuf,
+    pub go_out: PathBuf,
+    pub go_package: Option<String>,
+    pub py_out: PathBuf,
+}
+
+fn env(name: &str) -> Option<String> {
+    std::env::var(name).ok().filter(|value| !value.is_empty())
+}
+
+/// `pgc.toml` in the current directory or the nearest one above it.
+fn find_file() -> Option<PathBuf> {
+    let cwd = std::env::current_dir().ok()?;
+    cwd.ancestors().map(|dir| dir.join(FILE_NAME)).find(|path| path.is_file())
+}
+
+impl Config {
+    pub fn load(overrides: &Overrides) -> Result<Config, String> {
+        let path =
+            overrides.config.clone().or_else(|| env("PGC_CONFIG").map(PathBuf::from)).or_else(find_file);
+        let file = match &path {
+            Some(path) => {
+                let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
+                toml::from_str::<File>(&text).map_err(|e| format!("{}: {e}", path.display()))?
+            }
+            None => File::default(),
+        };
+        // Paths in the file are relative to it; paths from flags and the
+        // environment to the current directory.
+        let base = path.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
+        let resolve = |flag: &Option<PathBuf>, var: &str, from_file: &Option<PathBuf>, default: &str| {
+            if let Some(flag) = flag {
+                return flag.clone();
+            }
+            if let Some(value) = env(var) {
+                return PathBuf::from(value);
+            }
+            let relative = from_file.clone().unwrap_or_else(|| PathBuf::from(default));
+            let path = if relative.is_absolute() { relative } else { base.join(relative) };
+            // Shown relative to the current directory where it is under it.
+            match std::env::current_dir() {
+                Ok(cwd) => path.strip_prefix(&cwd).map(Path::to_path_buf).unwrap_or(path),
+                Err(_) => path,
+            }
+        };
+        Ok(Config {
+            schema: resolve(&overrides.schema, "PGC_SCHEMA", &file.schema.dir, "schema"),
+            migrations: resolve(
+                &overrides.migrations,
+                "PGC_MIGRATIONS",
+                &file.schema.migrations,
+                "migrations",
+            ),
+            database_url: overrides
+                .database_url
+                .clone()
+                .or_else(|| env("PGC_DATABASE_URL"))
+                .or_else(|| env("DATABASE_URL"))
+                .or(file.database.url),
+            queries: resolve(&overrides.queries, "PGC_QUERIES", &file.query.dir, "queries"),
+            go_out: resolve(&None, "PGC_GO_OUT", &file.query.go.out, "db"),
+            go_package: env("PGC_GO_PACKAGE").or(file.query.go.package),
+            py_out: resolve(&None, "PGC_PY_OUT", &file.query.py.out, "db"),
+            file: path,
+        })
+    }
+}
+
+/// The `pgc.toml` that `pgc init` writes.
+pub const TEMPLATE: &str = r#"# pgc settings. Paths are relative to this file. Every setting can also be
+# given with a flag or a PGC_* environment variable (see `pgc --help`).
+
+[schema]
+# SQL files that describe the schema as it should be, read in name order.
+dir = "schema"
+# Migrations generated by `pgc schema gen`, run in name order.
+migrations = "migrations"
+
+[database]
+# The database `pgc schema apply` and `pgc query` connect to. Better set
+# with PGC_DATABASE_URL or DATABASE_URL, to keep passwords out of the file.
+# url = "postgres://localhost/app"
+
+[query]
+# SQL files of named queries, see `pgc query new --help`.
+dir = "queries"
+
+[query.go]
+out = "db"
+# package = "db"
+
+[query.py]
+out = "db"
+"#;

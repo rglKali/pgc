@@ -1,0 +1,504 @@
+//! `pgc schema`: the schema files, the migrations made from them, and the
+//! databases they are applied to.
+
+use std::path::{Path, PathBuf};
+
+use pgc::ast::{ObjectName, ObjectRef, Statement, StatementKind};
+use pgc::schema::{Catalog, Migration as Changes, NoteKind};
+
+use crate::config::Config;
+use crate::input::{self, Source};
+use crate::migrations::{self, Migration};
+use crate::report::Reporter;
+use crate::summary;
+
+/// Builds a catalog from SQL files, reporting errors and warnings. Ignored
+/// statements are counted, or listed when `verbose`.
+pub fn load(sources: &[Source], verbose: bool, quiet: bool, reporter: &mut Reporter) -> Option<Catalog> {
+    let mut catalog = Catalog::new();
+    let mut ignored: Vec<(String, usize)> = Vec::new();
+    for source in sources {
+        let statements =
+            pgc::parse(&source.text).map_err(|error| reporter.parse_error(source, &error)).ok()?;
+        for statement in &statements {
+            let notes = match catalog.apply(statement) {
+                Ok(notes) => notes,
+                Err(error) => {
+                    reporter.schema_error(source, &error);
+                    return None;
+                }
+            };
+            for note in notes {
+                match note.kind {
+                    NoteKind::Warning => reporter.warning(source, &note.message, note.span),
+                    NoteKind::Ignored if verbose => reporter.note(source, &note.message, note.span),
+                    NoteKind::Ignored => match ignored.iter_mut().find(|(reason, _)| *reason == note.message)
+                    {
+                        Some((_, count)) => *count += 1,
+                        None => ignored.push((note.message, 1)),
+                    },
+                }
+            }
+        }
+    }
+    if !ignored.is_empty() && !quiet {
+        let total: usize = ignored.iter().map(|(_, count)| count).sum();
+        let mut message = format!("ignored {total} statement{} (-v lists them):", plural(total));
+        for (reason, count) in &ignored {
+            message.push_str(&format!("\n  {count:>4}  {reason}"));
+        }
+        reporter.message("note", &message);
+    }
+    Some(catalog)
+}
+
+pub fn plural(count: usize) -> &'static str {
+    if count == 1 { "" } else { "s" }
+}
+
+/// The schema as the schema files describe it.
+fn desired(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<(Catalog, usize)> {
+    if !config.schema.exists() {
+        reporter.error(&format!(
+            "no schema files: {} does not exist\n  \
+             Put the SQL that creates your schema there, or point to it with --schema, \
+             PGC_SCHEMA or [schema] dir in pgc.toml. `pgc init` sets up a project.",
+            config.schema.display()
+        ));
+        return None;
+    }
+    let sources =
+        input::read_paths(std::slice::from_ref(&config.schema)).map_err(|e| reporter.io_error(&e)).ok()?;
+    if sources.is_empty() {
+        reporter.error(&format!("no .sql files in {}", config.schema.display()));
+        return None;
+    }
+    let catalog = load(&sources, verbose, false, reporter)?;
+    Some((catalog, sources.len()))
+}
+
+fn list_migrations(config: &Config, reporter: &mut Reporter) -> Option<Vec<Migration>> {
+    migrations::list(&config.migrations).map_err(|e| reporter.error(&e)).ok()
+}
+
+/// The schema the migrations make, run one after the other.
+fn replay(migrations: &[Migration], reporter: &mut Reporter) -> Option<Catalog> {
+    let sources: Vec<&Source> = migrations.iter().map(|m| &m.source).collect();
+    let mut catalog = Catalog::new();
+    for source in sources {
+        let statements =
+            pgc::parse(&source.text).map_err(|error| reporter.parse_error(source, &error)).ok()?;
+        for statement in &statements {
+            if let Err(error) = catalog.apply(statement) {
+                reporter.schema_error(source, &error);
+                return None;
+            }
+        }
+    }
+    Some(catalog)
+}
+
+/// What the migrations are missing to make the schema.
+struct Plan {
+    migrations: Vec<Migration>,
+    changes: Changes,
+    schema_files: usize,
+}
+
+fn plan(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<Plan> {
+    let (target, schema_files) = desired(config, verbose, reporter)?;
+    let migrations = list_migrations(config, reporter)?;
+    let current = replay(&migrations, reporter)?;
+    let changes = current.diff(&target);
+    Some(Plan { migrations, changes, schema_files })
+}
+
+fn show_warnings(changes: &Changes, reporter: &mut Reporter) {
+    for warning in &changes.warnings {
+        reporter.warn(warning);
+    }
+}
+
+// --------------------------------------------------------------- commands
+
+pub fn show(
+    config: &Config,
+    paths: &[PathBuf],
+    sql: bool,
+    verbose: bool,
+    reporter: &mut Reporter,
+) -> Option<String> {
+    let catalog = if paths.is_empty() {
+        desired(config, verbose, reporter)?.0
+    } else {
+        let sources = input::read_paths(paths).map_err(|e| reporter.io_error(&e)).ok()?;
+        if sources.is_empty() {
+            reporter.error("no .sql files found");
+            return None;
+        }
+        load(&sources, verbose, false, reporter)?
+    };
+    Some(if sql { catalog.to_sql() } else { summary::summary(&catalog) })
+}
+
+pub fn diff(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
+    let plan = plan(config, verbose, reporter)?;
+    show_warnings(&plan.changes, reporter);
+    if plan.changes.statements.is_empty() {
+        reporter.info(&format!(
+            "no changes: {} makes the schema in {}",
+            describe_migrations(config, &plan.migrations),
+            config.schema.display()
+        ));
+        return Some(String::new());
+    }
+    Some(plan.changes.to_sql())
+}
+
+fn describe_migrations(config: &Config, migrations: &[Migration]) -> String {
+    match migrations.len() {
+        0 => format!("{} (no migrations yet)", config.migrations.display()),
+        n => format!("{} ({n} migration{})", config.migrations.display(), plural(n)),
+    }
+}
+
+/// Writes the changes to a new migration file, and returns its path.
+fn write_migration(
+    config: &Config,
+    name: Option<&str>,
+    changes: &Changes,
+    reporter: &mut Reporter,
+) -> Option<PathBuf> {
+    let name = match name {
+        Some(name) => migrations::slug(name),
+        None => name_for(&changes.statements),
+    };
+    let name = if name.is_empty() { "schema".to_string() } else { name };
+    std::fs::create_dir_all(&config.migrations)
+        .map_err(|e| reporter.error(&format!("{}: {e}", config.migrations.display())))
+        .ok()?;
+    let mut version = migrations::new_version();
+    // Two in the same second, as from a script.
+    let existing = migrations::list(&config.migrations).unwrap_or_default();
+    while existing.iter().any(|m| m.version >= version) {
+        version = (version.parse::<u64>().unwrap_or(0) + 1).to_string();
+    }
+    let path = config.migrations.join(format!("{version}_{name}.sql"));
+    let mut text =
+        String::from("-- Generated by `pgc schema gen`. Edit it as needed before it is applied.\n");
+    for warning in &changes.warnings {
+        for (i, line) in warning.lines().enumerate() {
+            text.push_str(if i == 0 { "-- warning: " } else { "--          " });
+            text.push_str(line);
+            text.push('\n');
+        }
+    }
+    text.push('\n');
+    text.push_str(&changes.to_sql());
+    std::fs::write(&path, text).map_err(|e| reporter.error(&format!("{}: {e}", path.display()))).ok()?;
+    Some(path)
+}
+
+pub fn generate(
+    config: &Config,
+    name: Option<&str>,
+    verbose: bool,
+    reporter: &mut Reporter,
+) -> Option<String> {
+    let plan = plan(config, verbose, reporter)?;
+    show_warnings(&plan.changes, reporter);
+    if plan.changes.statements.is_empty() {
+        reporter.info(&format!(
+            "nothing to generate: {} already makes the schema",
+            describe_migrations(config, &plan.migrations)
+        ));
+        return Some(String::new());
+    }
+    let path = write_migration(config, name, &plan.changes, reporter)?;
+    let count = plan.changes.statements.iter().filter(|s| !matches!(s.kind, StatementKind::Set(_))).count();
+    let review = if plan.changes.warnings.is_empty() { "" } else { " Read the warnings above," };
+    reporter.info(&format!(
+        "created {} ({count} statement{}).{review} Review it, then run `pgc schema apply`.",
+        path.display(),
+        plural(count)
+    ));
+    Some(format!("{}\n", path.display()))
+}
+
+pub fn check(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
+    let plan = plan(config, verbose, reporter)?;
+    if plan.changes.statements.is_empty() {
+        for warning in &plan.changes.warnings {
+            reporter.error(&format!("the migrations cannot make the schema: {warning}"));
+        }
+        if !plan.changes.warnings.is_empty() {
+            return None;
+        }
+        reporter.info(&format!(
+            "ok: {} makes the schema in {} ({} file{})",
+            describe_migrations(config, &plan.migrations),
+            config.schema.display(),
+            plan.schema_files,
+            plural(plan.schema_files)
+        ));
+        return Some(String::new());
+    }
+    reporter.error(&format!(
+        "the schema in {} has changes that no migration makes; `pgc schema gen` writes one. The changes:",
+        config.schema.display()
+    ));
+    show_warnings(&plan.changes, reporter);
+    Some(plan.changes.to_sql())
+}
+
+/// The migrations the database has run, checked against the files.
+struct DatabaseState {
+    client: postgres::Client,
+    pending: Vec<usize>,
+    applied: usize,
+}
+
+fn database_state(
+    config: &Config,
+    migrations: &[Migration],
+    reporter: &mut Reporter,
+) -> Option<DatabaseState> {
+    let Some(url) = &config.database_url else {
+        reporter.error(
+            "no database to connect to: give one with --db, PGC_DATABASE_URL, DATABASE_URL \
+             or [database] url in pgc.toml",
+        );
+        return None;
+    };
+    let mut client = migrations::connect(url).map_err(|e| reporter.error(&e)).ok()?;
+    let applied = migrations::applied(&mut client).map_err(|e| reporter.error(&e)).ok()?;
+    let mut ok = true;
+    for done in &applied {
+        match migrations.iter().find(|m| m.version == done.version) {
+            None => {
+                reporter.error(&format!(
+                    "the database has run migration {}_{}, which is not in {}",
+                    done.version,
+                    done.name,
+                    config.migrations.display()
+                ));
+                ok = false;
+            }
+            Some(file) if file.checksum() != done.checksum => {
+                reporter.error(&format!(
+                    "{} was changed after the database ran it. Put it back as it was, \
+                     and make the change in a new migration.",
+                    file.path.display()
+                ));
+                ok = false;
+            }
+            Some(_) => {}
+        }
+    }
+    if !ok {
+        return None;
+    }
+    let pending = (0..migrations.len())
+        .filter(|&i| !applied.iter().any(|a| a.version == migrations[i].version))
+        .collect();
+    Some(DatabaseState { client, pending, applied: applied.len() })
+}
+
+pub fn apply(
+    config: &Config,
+    name: Option<&str>,
+    dry_run: bool,
+    verbose: bool,
+    reporter: &mut Reporter,
+) -> Option<String> {
+    let plan = plan(config, verbose, reporter)?;
+    let mut output = String::new();
+    let mut migrations = plan.migrations;
+    if !plan.changes.statements.is_empty() {
+        show_warnings(&plan.changes, reporter);
+        if dry_run {
+            output.push_str("-- A new migration, which `pgc schema apply` would generate:\n");
+            output.push_str(&plan.changes.to_sql());
+            output.push('\n');
+        } else {
+            let path = write_migration(config, name, &plan.changes, reporter)?;
+            if !plan.changes.warnings.is_empty() {
+                reporter.error(&format!(
+                    "stopped: generated {}, which needs a review for the warnings above. \
+                     Edit it as needed, then run `pgc schema apply` again.",
+                    path.display()
+                ));
+                return None;
+            }
+            reporter.info(&format!("generated {}", path.display()));
+            migrations = list_migrations(config, reporter)?;
+        }
+    } else if !plan.changes.warnings.is_empty() {
+        show_warnings(&plan.changes, reporter);
+    }
+
+    let mut state = database_state(config, &migrations, reporter)?;
+    if state.pending.is_empty() {
+        if output.is_empty() {
+            reporter.info(&format!(
+                "the database is up to date ({} migration{})",
+                state.applied,
+                plural(state.applied)
+            ));
+        }
+        return Some(output);
+    }
+    if dry_run {
+        for &i in &state.pending {
+            let migration = &migrations[i];
+            output.push_str(&format!(
+                "-- {}\n{}\n",
+                migration.path.display(),
+                migration.source.text.trim_end()
+            ));
+            output.push('\n');
+        }
+        reporter.info(&format!(
+            "{} migration{} to apply; nothing was changed (--dry-run)",
+            state.pending.len(),
+            plural(state.pending.len())
+        ));
+        return Some(output);
+    }
+    for &i in &state.pending {
+        let migration = &migrations[i];
+        let started = std::time::Instant::now();
+        if let Err((message, offset)) = migrations::run(&mut state.client, migration) {
+            match offset {
+                Some(offset) => {
+                    let span = pgc::ast::Span { start: offset, end: offset };
+                    reporter.error_at(&migration.source, &message, span);
+                }
+                None => reporter.error(&format!("{}: {message}", migration.path.display())),
+            }
+            reporter
+                .info(&format!("{} was rolled back; the migrations before it stay applied.", migration.id()));
+            return None;
+        }
+        reporter.info(&format!("applied {} ({} ms)", migration.id(), started.elapsed().as_millis()));
+    }
+    let total = state.applied + state.pending.len();
+    reporter.info(&format!("the database is up to date ({total} migration{})", plural(total)));
+    Some(output)
+}
+
+pub fn status(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
+    let plan = plan(config, verbose, reporter)?;
+    let mut out = String::new();
+    let line = |out: &mut String, label: &str, text: &str| out.push_str(&format!("{label:<11}{text}\n"));
+    line(
+        &mut out,
+        "schema",
+        &format!("{} ({} file{})", config.schema.display(), plan.schema_files, plural(plan.schema_files)),
+    );
+    line(&mut out, "migrations", &describe_migrations(config, &plan.migrations));
+    let changes = plan.changes.statements.iter().filter(|s| !matches!(s.kind, StatementKind::Set(_))).count();
+    if changes == 0 {
+        line(&mut out, "", "the migrations make the schema");
+    } else {
+        line(
+            &mut out,
+            "",
+            &format!("{changes} change{} not in a migration: run `pgc schema gen`", plural(changes)),
+        );
+    }
+    match &config.database_url {
+        None => line(&mut out, "database", "none set (--db, PGC_DATABASE_URL or DATABASE_URL)"),
+        Some(url) => {
+            line(&mut out, "database", &migrations::redact(url));
+            let state = database_state(config, &plan.migrations, reporter)?;
+            line(&mut out, "", &format!("{} migration{} applied", state.applied, plural(state.applied)));
+            if state.pending.is_empty() {
+                line(&mut out, "", "up to date");
+            } else {
+                line(&mut out, "", &format!("{} to apply (`pgc schema apply`):", state.pending.len()));
+                for &i in &state.pending {
+                    line(&mut out, "", &format!("  {}", plan.migrations[i].id()));
+                }
+            }
+        }
+    }
+    Some(out)
+}
+
+pub fn init(config: &Config, reporter: &mut Reporter) -> Option<String> {
+    let mut created = Vec::new();
+    let config_path = Path::new(crate::config::FILE_NAME);
+    if config.file.is_none() {
+        std::fs::write(config_path, crate::config::TEMPLATE).map_err(|e| reporter.io_error(&e)).ok()?;
+        created.push(config_path.display().to_string());
+    } else if let Some(file) = &config.file {
+        reporter.info(&format!("using {}", file.display()));
+    }
+    for dir in [&config.schema, &config.migrations, &config.queries] {
+        if !dir.exists() {
+            std::fs::create_dir_all(dir).map_err(|e| reporter.io_error(&e)).ok()?;
+            created.push(format!("{}/", dir.display()));
+        }
+    }
+    if created.is_empty() {
+        reporter.info("nothing to do: the project is set up");
+    } else {
+        reporter.info(&format!("created {}", created.join(", ")));
+        reporter.info(
+            "next: write CREATE statements in the schema directory, run `pgc schema gen` to make the first \
+             migration, and `pgc schema apply` to run it.",
+        );
+    }
+    Some(String::new())
+}
+
+// ------------------------------------------------------------ file names
+
+fn last(name: &ObjectName) -> String {
+    name.0.last().map(|i| i.name.clone()).unwrap_or_default()
+}
+
+/// A file name for a migration, from what it changes first, such as
+/// `create_users` or `alter_orders_and_more`.
+fn name_for(statements: &[Statement]) -> String {
+    let mut names: Vec<String> = Vec::new();
+    for statement in statements {
+        let name = match &statement.kind {
+            StatementKind::CreateTable(t) => format!("create_{}", last(&t.name)),
+            StatementKind::AlterTable(t) => format!("alter_{}", last(&t.name)),
+            StatementKind::CreateType(t) => format!("create_{}", last(&t.name)),
+            StatementKind::AlterType(t) => format!("alter_{}", last(&t.name)),
+            StatementKind::CreateDomain(d) => format!("create_{}", last(&d.name)),
+            StatementKind::CreateView(v) => format!("create_{}", last(&v.name)),
+            StatementKind::CreateMaterializedView(v) => format!("create_{}", last(&v.name)),
+            StatementKind::CreateSequence(s) => format!("create_{}", last(&s.name)),
+            StatementKind::CreateIndex(i) => match &i.name {
+                Some(name) => format!("create_{}", name.name),
+                None => "create_index".into(),
+            },
+            StatementKind::CreateFunction(f) => format!("create_{}", last(&f.name)),
+            StatementKind::Drop(d) => match d.objects.first() {
+                Some(ObjectRef::Named { name, .. }) => format!("drop_{}", last(name)),
+                Some(ObjectRef::Routine { signature, .. }) => format!("drop_{}", last(&signature.name)),
+                _ => "drop".into(),
+            },
+            StatementKind::Set(_) | StatementKind::Comment(_) => continue,
+            _ => "schema".into(),
+        };
+        if !names.contains(&name) {
+            names.push(name);
+        }
+    }
+    // Tables say the most about a migration.
+    let tables = ["create_", "alter_", "drop_"].map(|prefix| {
+        statements.iter().find_map(|s| match &s.kind {
+            StatementKind::CreateTable(t) if prefix == "create_" => Some(format!("create_{}", last(&t.name))),
+            StatementKind::AlterTable(t) if prefix == "alter_" => Some(format!("alter_{}", last(&t.name))),
+            _ => None,
+        })
+    });
+    let first = tables.into_iter().flatten().next().or_else(|| names.first().cloned()).unwrap_or_default();
+    let name = if names.len() > 1 { format!("{first}_and_more") } else { first };
+    migrations::slug(&name)
+}
