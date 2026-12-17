@@ -117,6 +117,14 @@ Out of scope, by choice:
   and default privileges are about objects not made yet. Grants on each object say the same, in
   the schema file.
 
+### Safer migrations
+
+Done: `schema gen` writes plain, transactional DDL, with a `-- note:` above each statement that
+locks an existing table for longer than a moment, saying what it blocks and the lighter form to
+write by hand (`src/schema/locks.rs`). Notes do not wait for a review. Migrations run in a
+transaction, unless all their statements cannot (the `concurrently` ones, `migrations::mode`),
+and then one statement at a time; a migration that mixes both is an error.
+
 ### From an outside DX review (pgc 0.1.0)
 
 Done: the codegen bugs (`?column?`, `int | None | None`, `:one` queries that always return a row),
@@ -145,13 +153,8 @@ Not taken:
   defined in the schema files. Functions in C or from elsewhere are out of scope.
 - **PostgreSQL versions**: pgc follows PostgreSQL 18. Later: a target version, for syntax and for
   what migrations may use.
-- **Safer migrations.** Migrations are generated, so safety belongs mostly in `schema gen`: choose
-  forms that take light locks, and warn where it cannot. Examples:
-  - `create index concurrently` in a `-- pgc:no-transaction` migration;
-  - constraints added `not valid`, then validated;
-  - warnings for changes that rewrite or lock a large table.
-
-  Hand-edited migrations could get the same checks from `pgc lint`.
+- **Safer migrations**, the rest: `pgc lint` rules for hand-written migrations, with the same
+  checks as the notes of `schema gen` (`src/schema/locks.rs`).
 
 ## Known gaps
 

@@ -450,6 +450,12 @@ the up file then starts with a `-- pgc:review` line, which must be deleted
 before anything applies it. Review and edit both before the migration is applied: once a database has
 run it, the up file must not change.
 
+A statement that locks a table that already exists for longer than a moment,
+such as building an index or checking every row for a new constraint, gets a
+`-- note:` above it: what it blocks, and the lighter way to write it on a
+large table, such as `create index concurrently` in a migration of its own.
+Notes do not stop the migration: on a small table, the statement is fine.
+
 Prints the path of the up file. Writes nothing when there are no changes.")]
     Gen {
         #[command(flatten)]
@@ -465,8 +471,15 @@ Prints the path of the up file. Writes nothing when there are no changes.")]
     /// Run the migrations the database has not run, generating one first if needed
     #[command(long_about = "\
 Run the migrations the database has not run yet, in order, each in its own
-transaction. An up or down file whose first line is `-- pgc:no-transaction`
-runs outside one, for statements such as CREATE INDEX CONCURRENTLY.
+transaction: all of it, or nothing.
+
+A few statements cannot run in a transaction: create index concurrently,
+drop index concurrently, and detach partition concurrently. A migration of
+such statements only (and settings such as `set lock_timeout`) runs outside
+one, a statement at a time; if one fails, those before it stay done, and the
+migration is not recorded, to be fixed and run again. A migration that mixes
+them with other statements is refused, by `pgc schema check` too: move them
+to a migration of their own.
 
 If the schema files have changes that no migration makes, a migration is
 generated first, as `pgc schema gen` would: a convenience for development.

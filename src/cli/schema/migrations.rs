@@ -5,8 +5,8 @@
 //! version is the UTC time it was made, such as `20261217093000`. The up file
 //! makes the change, the down file undoes it. A single `<version>_<name>.sql`
 //! is an up file without a down file. Migrations run in version order, each
-//! in its own transaction, unless the file's first line is
-//! `-- pgc:no-transaction`.
+//! in its own transaction, unless their statements cannot run in one, such
+//! as `create index concurrently`: see [`mode`].
 
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -14,8 +14,6 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use postgres::{Client, NoTls};
 
 use crate::input::{self, Source};
-
-pub const NO_TRANSACTION: &str = "-- pgc:no-transaction";
 
 /// The first line of a baseline: a migration that `pgc schema squash` made
 /// to stand for every migration up to its version.
@@ -393,34 +391,114 @@ pub fn revert(
     execute(client, &down.source.text, forget, &[&migration.version])
 }
 
+/// How a migration file runs.
+pub enum Mode {
+    /// In one transaction: all of it, or nothing.
+    Transaction,
+    /// Outside a transaction, one statement at a time, as its statements
+    /// cannot run in one. The byte ranges of the statements.
+    Statements(Vec<(usize, usize)>),
+}
+
+/// Whether PostgreSQL refuses to run the statement in a transaction.
+fn outside_transaction(kind: &pgc::ast::StatementKind) -> bool {
+    use pgc::ast::{AlterTableAction, StatementKind};
+    match kind {
+        StatementKind::CreateIndex(index) => index.concurrently,
+        StatementKind::Drop(drop) => drop.concurrently,
+        StatementKind::AlterTable(alter) => alter
+            .actions
+            .iter()
+            .any(|action| matches!(action, AlterTableAction::DetachPartition { concurrently: true, .. })),
+        _ => false,
+    }
+}
+
+/// How a migration runs: in a transaction, unless its statements cannot run
+/// in one. A file that has both kinds is an error, at the first statement
+/// that cannot run in a transaction: such a file would be neither all or
+/// nothing, nor plainly one operation that cannot be.
+pub fn mode(text: &str) -> Result<Mode, (String, pgc::ast::Span)> {
+    use pgc::ast::StatementKind;
+    // SQL that does not parse fails elsewhere, with a better message.
+    let Ok(statements) = pgc::parse(text) else { return Ok(Mode::Transaction) };
+    let outside: Vec<&pgc::ast::Statement> =
+        statements.iter().filter(|s| outside_transaction(&s.kind)).collect();
+    let Some(first) = outside.first() else { return Ok(Mode::Transaction) };
+    // Settings, such as lock_timeout, go with either kind.
+    let other =
+        statements.iter().find(|s| !outside_transaction(&s.kind) && !matches!(s.kind, StatementKind::Set(_)));
+    if let Some(other) = other {
+        let what = pgc::to_sql(std::slice::from_ref(*first));
+        let what: String = what.split_whitespace().take(3).collect::<Vec<_>>().join(" ").to_lowercase();
+        let message = format!(
+            "`{what}` cannot run in a transaction, so it cannot share a migration with statements that \
+             run in one, such as the one at line {}. Move it to a migration of its own, which pgc runs \
+             outside a transaction, one statement at a time.",
+            text[..other.span.start].matches('\n').count() + 1
+        );
+        return Err((message, first.span));
+    }
+    Ok(Mode::Statements(statements.iter().map(|s| (s.span.start, s.span.end)).collect()))
+}
+
 fn execute(
     client: &mut Client,
     text: &str,
     record: &str,
     values: &[&(dyn postgres::types::ToSql + Sync)],
 ) -> Result<(), (String, Option<usize>)> {
-    let fail = |e: postgres::Error| {
-        let offset = e.as_db_error().and_then(|db| match db.position() {
+    // Where in the file an error is, from where PostgreSQL says it is in
+    // the text it ran, which starts at `start` in the file.
+    let at = |e: &postgres::Error, start: usize| {
+        e.as_db_error().and_then(|db| match db.position() {
             Some(postgres::error::ErrorPosition::Original(position)) => {
                 // PostgreSQL counts characters from 1.
-                text.char_indices().nth(*position as usize - 1).map(|(i, _)| i)
+                text[start..].char_indices().nth(*position as usize - 1).map(|(i, _)| start + i)
             }
             _ => None,
-        });
-        (error_text(&e), offset)
+        })
     };
+    let fail = |e: postgres::Error| (error_text(&e), at(&e, 0));
+    let mode = mode(text).map_err(|(message, span)| (message, Some(span.start)))?;
     client.batch_execute(CREATE_TABLE).map_err(fail)?;
     // Unqualified names mean `public`, as when pgc reads the files, whatever
     // the user's own search path.
     client.batch_execute("SET search_path = public").map_err(fail)?;
-    if text.trim_start().starts_with(NO_TRANSACTION) {
-        client.batch_execute(text).map_err(fail)?;
-        client.execute(record, values).map_err(fail)?;
-    } else {
-        let mut transaction = client.transaction().map_err(fail)?;
-        transaction.batch_execute(text).map_err(fail)?;
-        transaction.execute(record, values).map_err(fail)?;
-        transaction.commit().map_err(fail)?;
+    match mode {
+        Mode::Transaction => {
+            let mut transaction = client.transaction().map_err(fail)?;
+            transaction.batch_execute(text).map_err(fail)?;
+            transaction.execute(record, values).map_err(fail)?;
+            transaction.commit().map_err(fail)?;
+        }
+        Mode::Statements(ranges) => {
+            // One at a time: PostgreSQL runs several statements sent together
+            // in one transaction.
+            for (n, &(start, end)) in ranges.iter().enumerate() {
+                if let Err(e) = client.batch_execute(&text[start..end]) {
+                    let mut message = error_text(&e);
+                    message.push_str(&format!(
+                        "\n  this migration runs outside a transaction, as its statements cannot run in one: \
+                         {}. It is not recorded as run: fix it and run it again, with `if not exists` and \
+                         `if exists` so that what was done is skipped.",
+                        match n {
+                            0 => "nothing of it was run".to_string(),
+                            1 => "the statement before this one stays done".to_string(),
+                            n => format!("the {n} statements before this one stay done"),
+                        }
+                    ));
+                    if text[start..end].to_lowercase().contains("concurrently") {
+                        message.push_str(
+                            " A failed `create index concurrently` leaves an invalid index behind: \
+                             drop it first.",
+                        );
+                    }
+                    return Err((message, at(&e, start).or(Some(start))));
+                }
+            }
+            client.execute(record, values).map_err(fail)?;
+        }
     }
     Ok(())
 }

@@ -170,3 +170,16 @@ fn ddl_breaks_by_clause_before_lists() {
         "create trigger orders_set_updated_at -- keeps it current\n before update on public.orders for each row execute function set_updated_at();",
     );
 }
+
+#[test]
+fn foreign_keys_break_before_references() {
+    let sql = "alter table public.orders add constraint orders_customer_id_fkey foreign key (customer_id) references public.customers (id);";
+    assert_eq!(
+        lower(sql),
+        "alter table public.orders\n    add constraint orders_customer_id_fkey foreign key (customer_id)\n        references public.customers (id);\n"
+    );
+    check(sql);
+    check(
+        "create table t (\n    customer_id bigint not null references public.customers_with_a_long_name (id) on delete cascade\n);",
+    );
+}

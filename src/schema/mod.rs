@@ -22,6 +22,7 @@ mod builtin_types;
 mod casts;
 mod diff;
 pub(crate) mod expr;
+pub mod locks;
 mod names;
 pub mod privileges;
 mod render;

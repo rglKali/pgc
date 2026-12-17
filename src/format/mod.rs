@@ -615,10 +615,26 @@ impl<'a> Formatter<'a> {
                 out.push(Doc::Line);
             }
             let mut item = Vec::new();
-            self.run(start, end, &mut item, true);
+            self.run_clauses(start, end, &mut item);
             out.push(group(item));
         }
         out
+    }
+
+    /// A list item, which breaks before `references` before it breaks its
+    /// own lists: a foreign key's target goes on a line of its own.
+    fn run_clauses(&self, a: usize, b: usize, out: &mut Vec<Doc>) {
+        match self.top_level(a, b).find(|&k| k > a && self.is(k, "references")) {
+            Some(at) => {
+                self.run(a, at, out, true);
+                let mut rest = vec![Doc::Line];
+                let mut part = Vec::new();
+                self.run(at, b, &mut part, true);
+                rest.push(group(part));
+                out.push(Doc::Nest(rest));
+            }
+            None => self.run(a, b, out, true),
+        }
     }
 
     fn query_start(&self, i: usize) -> bool {

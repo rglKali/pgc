@@ -559,3 +559,55 @@ fn one_bad_query_does_not_hide_the_others() {
     assert!(stderr.contains("column nope does not exist"), "{stderr}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn concurrently_needs_a_migration_of_its_own() {
+    let schema = "create table t (\n    a int\n);\ncreate index t_a on t (a);\n";
+    let dir = project(
+        "concurrently",
+        &[
+            ("db/schema.sql", schema),
+            ("db/migrations/1_t.sql", "create table t (a int);\n"),
+            (
+                "db/migrations/2_idx.sql",
+                "set lock_timeout = '5s';\ncreate index concurrently t_a on t (a);\n",
+            ),
+        ],
+    );
+    let ok = pgc_in(&dir, &["schema", "check"]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    std::fs::write(
+        dir.join("db/migrations/2_idx.sql"),
+        "create table u (a int);\ncreate index concurrently t_a on t (a);\n",
+    )
+    .unwrap();
+    std::fs::write(dir.join("db/schema.sql"), format!("{schema}create table u (\n    a int\n);\n")).unwrap();
+    let mixed = pgc_in(&dir, &["schema", "check"]);
+    assert!(!mixed.status.success());
+    let stderr = text(&mixed.stderr);
+    assert!(stderr.contains("`create index concurrently` cannot run in a transaction"), "{stderr}");
+    assert!(stderr.contains("db/migrations/2_idx.sql:2:1"), "{stderr}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gen_notes_locks_on_existing_tables() {
+    let old = "create table t (\n    id bigint primary key,\n    a int\n);\n";
+    let new = "create table t (\n    id bigint primary key,\n    a bigint not null\n);\ncreate index t_a_idx on t (a);\n\
+               create table u (\n    b int\n);\ncreate index u_b_idx on u (b);\n";
+    let dir = project("locks", &[("db/schema.sql", new), ("db/migrations/1_t.sql", old)]);
+    assert!(pgc_in(&dir, &["schema", "gen", "change"]).status.success());
+    let up = std::fs::read_dir(dir.join("db/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .find(|p| p.to_string_lossy().ends_with("_change.up.sql"))
+        .unwrap();
+    let up = std::fs::read_to_string(up).unwrap();
+    assert!(up.contains("-- note: rewrites public.t and its indexes"), "{up}");
+    assert!(up.contains("-- note: reads every row of public.t while reads and writes are blocked"), "{up}");
+    assert!(up.contains("-- note: blocks writes to public.t until the index is built"), "{up}");
+    // A table the migration creates locks nothing anyone uses.
+    assert_eq!(up.matches("-- note:").count(), 3, "{up}");
+    assert!(!up.contains("pgc:review"), "notes do not wait for a review:\n{up}");
+    std::fs::remove_dir_all(dir).unwrap();
+}

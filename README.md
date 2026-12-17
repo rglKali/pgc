@@ -85,8 +85,24 @@ the warnings and deleted that line.
 while developing. With `--no-generate`, or when `CI` is set, it refuses instead: only migrations that
 were written, reviewed and committed run in CI and production.
 
-Each migration runs in a transaction, unless its first line is `-- pgc:no-transaction`. The database
-records what it has run in `pgc.migrations`, with a checksum: an applied migration must not change.
+`schema gen` notes the statements that lock a table that exists for longer than a moment, such as
+`create index` or a new foreign key, with a `-- note:` above each: what it blocks, and the lighter
+form to write instead on a large table. pgc does not know how large your tables are, so it does not
+change the statement for you.
+
+Each migration runs in a transaction. A few statements cannot: `create index concurrently`, `drop
+index concurrently` and `detach partition concurrently`, which change a busy table without blocking
+writes. A migration of only such statements runs outside a transaction, one at a time. A migration
+that mixes them with others is refused, so that every migration is either all or nothing, or plainly
+one operation that cannot be:
+
+```sql
+-- db/migrations/20261217120000_orders_by_customer.up.sql
+create index concurrently if not exists orders_customer_idx on orders (customer_id);
+```
+
+The database records what it has run in `pgc.migrations`, with a checksum: an applied migration must
+not change.
 
 To redo the newest migration on your own database while developing:
 
