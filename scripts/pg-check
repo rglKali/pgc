@@ -41,6 +41,11 @@ check() {
         "$PGC" schema gen change >/dev/null 2>gen.err || { echo "gen failed"; cat gen.err; exit 1; }
         "$PGC" schema check >/dev/null 2>check.err || { echo "one gen is not enough"; cat check.err; exit 1; }
         "$PGC" schema apply >/dev/null 2>apply.err || { echo "apply failed"; cat apply.err; exit 1; }
+        "$PGC" schema drift >drift.out 2>drift.err || { echo "drift right after apply"; cat drift.err drift.out; exit 1; }
+        if [ -n "${PG_CHECK_FALLBACK:-}" ]; then
+            psql -d a -c "drop table pgc.snapshots"
+            "$PGC" schema drift >fallback.out 2>&1 || { echo "fallback drift: $(grep -c ';' fallback.out) statements"; grep -v '^  \|^error' fallback.out | head -"${PG_CHECK_LINES:-30}"; }
+        fi
         psql -d b -f "$to" >/dev/null 2>load.err || { echo "the target does not load"; cat load.err; exit 1; }
         diff -u <(dump b) <(dump a) | grep '^[-+]' | grep -v '^[-+]\{3\}' >dump.diff
         known="$ROOT/tests/pg/${name%% *}.known"

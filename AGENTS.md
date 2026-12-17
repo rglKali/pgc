@@ -9,9 +9,9 @@ from the user's side. This file is for whoever changes it.
 - **The CLI is the product.** The parser, model and diff exist to serve the commands. Every command and
   option has `--help` that a person or an agent can act on without other docs; keep it that way, and
   update the help when behaviour changes.
-- **Offline.** No command needs a database except `schema apply`, `schema status` and `schema down`.
+- **Offline.** No command needs a database except `schema apply`, `status`, `down`, `drift` and `dev`.
   Never use a database to analyse queries, infer types or diff schemas: everything comes from parsing
-  and the schema model.
+  and the schema model. A live schema is read with `pg_dump`, and parsed like the files.
 - **Opinionated.** pgc is made for one way of working, not every way. Pick a sensible default and say
   what was chosen, rather than adding an option.
 - **Plain SQL in, plain SQL out.** Migrations are SQL files a person can read and edit. Queries are
@@ -90,15 +90,52 @@ Add a pair when changing the diff. Run it before committing diff or model change
 ## Roadmap
 
 Migrations stay explicit: the schema file is compared with what the migration files make, and the files
-are what runs everywhere. `pgc schema squash` keeps their number down. The first two items cover what
-comparing with a live database would do better, without giving that up.
+are what runs everywhere. `pgc schema squash` keeps their number down. `pgc schema drift` and `pgc
+schema dev` read a live database with `pg_dump --schema-only`, parsed by pgc's own parser (`src/cli/
+schema/live.rs`). Drift compares two dumps (the one recorded in `pgc.snapshots` after `apply` or
+`down`, and today's), so it is exact; `dev` records the schema it ran with the dump, and compares the
+files with that while the dump is unchanged. `PG_CHECK_FALLBACK=1 scripts/pg-check` shows how far the
+comparison without a record (dump against the replayed migrations) is from exact.
 
-- **`pgc schema drift`**: reads a live database with `pg_dump --schema-only`, parses it with pgc's own
-  parser, and reports where the database differs from what its applied migrations make, such as an
-  `alter table` someone ran by hand. Read-only.
-- **`pgc schema push`**: for throwaway development databases. It diffs the schema file against the live
-  database and runs the result, with no migration file. It refuses a database that has
-  `pgc.migrations` records, so that it can never touch a real environment.
+### From an outside DX review (pgc 0.1.0)
+
+An agent used pgc end to end on a real project and broke it on purpose. What we take from it, most
+important first:
+
+- **Bugs in query codegen.**
+  - A column without an alias is named `?column?` by PostgreSQL, and its trailing `?` is read as the
+    "may be NULL" override: `select 1` gives a column `?column` that may be NULL. Name such columns
+    `column` (or require an alias), and only read `!`/`?` from aliases the user wrote.
+  - Python writes `int | None | None` for a `:one` query whose single column may be NULL.
+  - `:one` cannot tell "no row" from "a NULL value", and always returns an optional. Infer the
+    queries that always return exactly one row (an aggregate without `group by`, `insert ... returning`
+    without `on conflict do nothing` or a `where`) and return a plain value for them.
+- **The review gate on data loss.** `apply` stops when a generated migration has warnings, but running
+  it again goes through, which is the natural retry for an agent. Write a `-- pgc:review` line into
+  such files, and refuse to apply until a person deletes it.
+- **`apply` generating migrations** is handy locally, but in CI or production a migration nobody
+  reviewed could run. Add `--no-generate`, and do not generate when `CI` is set.
+- **Settings flags on commands that ignore them.** `--db` is global, so `pgc schema diff --db ...`
+  looks as if it compared with the database. Show and accept each setting only on the commands that
+  use it.
+- **`status` with an edited migration** prints only the error. Show the whole status and mark the file.
+- **Output for programs.** `--format json` for `query check`, `lint`, `schema status`, `schema drift` and
+  the warnings of `diff`/`gen`. Report every error in one run (query check stops at the first).
+- **`pgc check`**: one command for CI, hooks and agents: `schema check`, `query check`, `lint` and
+  `fmt --check`.
+- **Lint rules**: a foreign key whose column type differs from the key it references (`int` pointing
+  at `bigint`); the placeholder doc comment that `pgc query new` writes, left unchanged.
+- **Shorter output**: `apply --dry-run` lists the pending migrations; `--sql` prints their text.
+- **Grants**: `grant`/`revoke` are ignored today, while policies are modelled.
+- **Smaller**: shell completions (`pgc completions zsh`), "did you mean" for misspelled names,
+  `--unsafe-fixes` for lint fixes that are only safe for tables no migration has created yet (such
+  as `timestamp` to `timestamptz`).
+
+Not taken: a `:onerequired` return kind (inference covers it), and `pgc schema rehash` (`down
+--discard` covers editing an applied migration in development).
+
+### Later
+
 - **Extensions**: types and functions from extensions, at least `ltree` and `uuid-ossp`. Today their
   types are kept as written, with a warning.
 - **Triggers and PL/pgSQL**: triggers and the PL/pgSQL functions they call, when the functions are
@@ -121,4 +158,8 @@ comparing with a live database would do better, without giving that up.
   model custom names for them (pg_dump writes them when a table was attached with its own index). A
   parent index made `on only` and left invalid on purpose is not modelled either. See
   `tests/pg/regression.known`.
+- `pgc schema drift` without a record compares a dump with the replayed migrations, and shows
+  differences that are only spelling: views whose tables are not qualified with their schema, the
+  `with no data` that pg_dump writes on every materialized view, collations, extension types and
+  comments. `--accept` records the database as it is.
 - Removing or reordering enum values needs a new type, which pgc leaves to the user, with a warning.

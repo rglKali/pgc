@@ -173,6 +173,23 @@ fn column_ref(table: &QualifiedName, column: &str) -> ObjectRef {
 }
 
 /// The words of a view's query, to find what it uses.
+/// Whether every table a view's query reads is named with its schema, so
+/// that the search path it was made with does not matter. pg_dump writes
+/// views this way, with an empty search path.
+fn names_qualified(view: &View) -> bool {
+    struct Find(bool);
+    impl crate::ast::visit::Visitor for Find {
+        fn table_ref(&mut self, table: &crate::ast::TableRef) {
+            if let crate::ast::TableRef::Table { relation, .. } = table {
+                self.0 &= relation.name.0.len() > 1;
+            }
+        }
+    }
+    let mut find = Find(true);
+    crate::ast::visit::walk_query(&mut find, &view.query);
+    find.0
+}
+
 fn query_words(view: &View) -> BTreeSet<String> {
     let query = view.query.to_string();
     query
@@ -1081,7 +1098,12 @@ impl Differ<'_> {
                 }
             }
         }
-        let comparable = |view: &View| View { comment: None, triggers: BTreeMap::new(), ..view.clone() };
+        let comparable = |view: &View| View {
+            comment: None,
+            triggers: BTreeMap::new(),
+            search_path: if names_qualified(view) { vec![] } else { view.search_path.clone() },
+            ..view.clone()
+        };
         let mut old_views: Vec<&View> = old.schemas.values().flat_map(|s| s.views.values()).collect();
         old_views.sort_by_key(|v| v.order.0);
         let mut changed_names: BTreeSet<String> = changed_tables;

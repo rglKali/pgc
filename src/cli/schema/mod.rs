@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use pgc::ast::{ObjectName, ObjectRef, Statement, StatementKind};
 use pgc::schema::{Catalog, Migration as Changes, NoteKind};
 
+mod live;
 mod migrations;
 mod summary;
 
@@ -94,8 +95,11 @@ fn list_migrations(config: &Config, reporter: &mut Reporter) -> Option<Vec<Migra
 }
 
 /// The schema the migrations make, run one after the other.
-fn replay(migrations: &[Migration], reporter: &mut Reporter) -> Option<Catalog> {
-    let sources: Vec<&Source> = migrations.iter().map(|m| &m.source).collect();
+fn replay<'a>(
+    migrations: impl IntoIterator<Item = &'a Migration>,
+    reporter: &mut Reporter,
+) -> Option<Catalog> {
+    let sources: Vec<&Source> = migrations.into_iter().map(|m| &m.source).collect();
     let mut catalog = Catalog::new();
     for source in sources {
         let statements =
@@ -520,6 +524,8 @@ pub fn apply(
         ));
         return Some(output);
     }
+    let url = config.database_url.as_deref().unwrap_or_default();
+    refuse_drift(url, &migrations, &mut state, reporter)?;
     for &i in &state.pending {
         let migration = &migrations[i];
         let started = std::time::Instant::now();
@@ -533,13 +539,256 @@ pub fn apply(
             }
             reporter
                 .info(&format!("{} was rolled back; the migrations before it stay applied.", migration.id()));
+            record_snapshot(url, &mut state.client, reporter);
             return None;
         }
         reporter.info(&format!("applied {} ({} ms)", migration.id(), started.elapsed().as_millis()));
     }
+    record_snapshot(url, &mut state.client, reporter);
     let total = state.applied + state.pending.len();
     reporter.info(&format!("the database is up to date ({total} migration{})", plural(total)));
     Some(output)
+}
+
+/// The schema a database has, and the one it should have: as pgc recorded
+/// it after the last `apply` or `down`, or else as its applied migrations
+/// make it.
+struct Drift {
+    expected: Catalog,
+    live: Catalog,
+    /// Compared with a snapshot: both are pg_dump's, so equal schemas compare
+    /// equal. Without one, PostgreSQL's rewriting of expressions can show as
+    /// changes.
+    exact: bool,
+}
+
+impl Drift {
+    /// What was changed outside the migrations.
+    fn changes(&self) -> Changes {
+        self.expected.diff(&self.live)
+    }
+}
+
+fn find_drift(
+    url: &str,
+    migrations: &[Migration],
+    state: &mut DatabaseState,
+    reporter: &mut Reporter,
+) -> Option<Drift> {
+    let dump = live::dump(url, reporter)?;
+    let snapshot =
+        migrations::snapshot(&mut state.client, "migrations").map_err(|e| reporter.error(&e)).ok()?;
+    let live = live::model(&dump, reporter)?;
+    match snapshot {
+        Some(snapshot) if snapshot.dump == dump.text => {
+            Some(Drift { expected: live.clone(), live, exact: true })
+        }
+        Some(snapshot) => {
+            let source = Source { name: "<the schema pgc recorded>".into(), text: snapshot.dump };
+            let expected = live::model(&source, reporter)?;
+            Some(Drift { expected, live, exact: true })
+        }
+        None => {
+            let applied =
+                migrations.iter().enumerate().filter(|(i, _)| !state.pending.contains(i)).map(|(_, m)| m);
+            let expected = replay(applied, reporter)?;
+            Some(Drift { expected, live, exact: false })
+        }
+    }
+}
+
+/// Records the database's schema, after `apply` or `down` changed it.
+fn record_snapshot(url: &str, client: &mut postgres::Client, reporter: &mut Reporter) {
+    if !live::available() {
+        reporter.info("pg_dump was not found, so pgc did not record the schema, and cannot check for drift");
+        return;
+    }
+    let Some(dump) = live::dump(url, reporter) else { return };
+    let snapshot = migrations::Snapshot { dump: dump.text, schema: None };
+    if let Err(error) = migrations::save_snapshot(client, "migrations", &snapshot) {
+        reporter.error(&format!("could not record the schema: {error}"));
+    }
+}
+
+/// Before `apply` or `down` change the database: stops if it was changed
+/// outside its migrations since pgc recorded it.
+fn refuse_drift(
+    url: &str,
+    migrations: &[Migration],
+    state: &mut DatabaseState,
+    reporter: &mut Reporter,
+) -> Option<()> {
+    if !live::available() {
+        return Some(());
+    }
+    let has_snapshot =
+        migrations::snapshot(&mut state.client, "migrations").map_err(|e| reporter.error(&e)).ok()?;
+    if has_snapshot.is_none() {
+        return Some(());
+    }
+    let drift = find_drift(url, migrations, state, reporter)?;
+    let count = statement_count(&drift.changes());
+    if count > 0 {
+        reporter.error(&format!(
+            "stopped: the database has {count} change{} made outside its migrations since pgc recorded it. \
+             `pgc schema drift` shows them; undo them, or keep them with `pgc schema drift --accept`.",
+            plural(count)
+        ));
+        return None;
+    }
+    Some(())
+}
+
+fn statement_count(changes: &Changes) -> usize {
+    changes.statements.iter().filter(|s| !matches!(s.kind, StatementKind::Set(_))).count()
+}
+
+fn database_url<'a>(config: &'a Config, reporter: &mut Reporter) -> Option<&'a str> {
+    let url = config.database_url.as_deref();
+    if url.is_none() {
+        reporter.error(
+            "no database to connect to: give one with --db, PGC_DATABASE_URL, DATABASE_URL \
+             or [database] url in pgc.toml",
+        );
+    }
+    url
+}
+
+/// What `pgc schema drift` should do.
+pub struct DriftOptions {
+    pub revert: bool,
+    pub accept: bool,
+}
+
+pub fn drift(config: &Config, options: &DriftOptions, reporter: &mut Reporter) -> Option<String> {
+    let url = database_url(config, reporter)?;
+    let migrations = list_migrations(config, reporter)?;
+    let mut state = database_state(config, &migrations, reporter)?;
+    if options.accept {
+        let dump = live::dump(url, reporter)?;
+        let snapshot = migrations::Snapshot { dump: dump.text, schema: None };
+        migrations::save_snapshot(&mut state.client, "migrations", &snapshot)
+            .map_err(|e| reporter.error(&e))
+            .ok()?;
+        reporter.info("recorded the database's schema as it is: drift is now counted from here");
+        return Some(String::new());
+    }
+    let drift = find_drift(url, &migrations, &mut state, reporter)?;
+    let changes = drift.changes();
+    let count = statement_count(&changes);
+    let compared = if drift.exact {
+        "the schema pgc recorded when it last changed it"
+    } else {
+        "the schema its applied migrations make (pgc has no record of it yet)"
+    };
+    if count == 0 {
+        reporter.info(&format!("no drift: the database matches {compared}"));
+        return Some(String::new());
+    }
+    let mut message = format!("the database has {count} change{} compared with {compared}.", plural(count));
+    if !drift.exact {
+        message.push_str(
+            "\n  Without a record, PostgreSQL's own rewriting of expressions, such as casts it adds to \
+             defaults, can show as changes too. Once you have checked them, \
+             `pgc schema drift --accept` records the database as it is.",
+        );
+    }
+    if options.revert {
+        message.push_str("\n  The SQL that undoes them follows: review it, and run it by hand.");
+        reporter.error(&message);
+        let undo = drift.live.diff(&drift.expected);
+        show_warnings(&undo, reporter);
+        return Some(styled(config, &undo));
+    }
+    message.push_str(
+        "\n  The SQL of the changes follows. To keep them: add them to the schema files, generate a \
+         migration, and make it not fail on this database; or, if they are wanted only here, \
+         `pgc schema drift --accept`. To undo them, `pgc schema drift --revert` prints the SQL.",
+    );
+    reporter.error(&message);
+    Some(styled(config, &changes))
+}
+
+/// What `pgc schema dev` should do.
+pub struct DevOptions {
+    pub dry_run: bool,
+    pub force: bool,
+    pub verbose: bool,
+}
+
+pub fn dev(config: &Config, options: &DevOptions, reporter: &mut Reporter) -> Option<String> {
+    let url = database_url(config, reporter)?;
+    let (target, _) = desired(config, options.verbose, reporter)?;
+    let mut client = migrations::connect(url).map_err(|e| reporter.error(&e)).ok()?;
+    let applied = migrations::applied(&mut client).map_err(|e| reporter.error(&e)).ok()?;
+    if !applied.is_empty() {
+        reporter.error(&format!(
+            "the database at {} is managed by migrations ({} applied), so `pgc schema dev` leaves it alone. \
+             Use a database of its own for development, such as one created with `createdb app_dev`.",
+            migrations::redact(url),
+            applied.len()
+        ));
+        return None;
+    }
+    // What the database has: the schema dev ran last, if nothing changed
+    // it since, which compares exactly with the files; else its live schema.
+    let dump = live::dump(url, reporter)?;
+    let snapshot = migrations::snapshot(&mut client, "dev").map_err(|e| reporter.error(&e)).ok()?;
+    let current = match snapshot {
+        Some(migrations::Snapshot { dump: recorded, schema: Some(schema) }) if recorded == dump.text => {
+            live::model(
+                &Source { name: "<the schema pgc schema dev ran last>".into(), text: schema },
+                reporter,
+            )?
+        }
+        _ => live::model(&dump, reporter)?,
+    };
+    let changes = current.diff(&target);
+    let record = |client: &mut postgres::Client, reporter: &mut Reporter| {
+        let Some(dump) = live::dump(url, reporter) else { return };
+        let snapshot = migrations::Snapshot { dump: dump.text, schema: Some(target.to_sql()) };
+        if let Err(error) = migrations::save_snapshot(client, "dev", &snapshot) {
+            reporter.error(&format!("could not record the schema: {error}"));
+        }
+    };
+    if changes.statements.is_empty() {
+        record(&mut client, reporter);
+        reporter.info(&format!("the database is up to date with {}", config.schema.display()));
+        return Some(String::new());
+    }
+    show_warnings(&changes, reporter);
+    let sql = styled(config, &changes);
+    if options.dry_run {
+        reporter.info("nothing was changed (--dry-run)");
+        return Some(sql);
+    }
+    if !changes.warnings.is_empty() && !options.force {
+        reporter
+            .error("stopped: this loses data, as the warnings above say. Run again with --force to go on.");
+        return None;
+    }
+    let started = std::time::Instant::now();
+    let result = client.transaction().and_then(|mut transaction| {
+        transaction.batch_execute(&sql)?;
+        transaction.commit()
+    });
+    if let Err(error) = result {
+        reporter.error(&format!(
+            "{}\n  nothing was changed. The SQL it ran (`pgc schema dev --dry-run` prints it):\n{}",
+            migrations::error_text(&error),
+            sql.trim_end()
+        ));
+        return None;
+    }
+    record(&mut client, reporter);
+    let count = statement_count(&changes);
+    reporter.info(&format!(
+        "updated the database to {} ({count} statement{}, {} ms)",
+        config.schema.display(),
+        plural(count),
+        started.elapsed().as_millis()
+    ));
+    Some(String::new())
 }
 
 /// What `pgc schema squash` should do.
@@ -819,6 +1068,8 @@ pub fn down(config: &Config, options: &DownOptions, reporter: &mut Reporter) -> 
         );
         return None;
     }
+    let url = config.database_url.as_deref().unwrap_or_default();
+    refuse_drift(url, &migrations, &mut state, reporter)?;
     for &i in &targets {
         let migration = &migrations[i];
         let down = migration.down.as_ref().expect("checked above");
@@ -832,6 +1083,7 @@ pub fn down(config: &Config, options: &DownOptions, reporter: &mut Reporter) -> 
                 None => reporter.error(&format!("{}: {message}", down.path.display())),
             }
             reporter.info(&format!("undoing {} was rolled back; it stays applied.", migration.id()));
+            record_snapshot(url, &mut state.client, reporter);
             return None;
         }
         reporter.info(&format!("undid {} ({} ms)", migration.id(), started.elapsed().as_millis()));
@@ -844,6 +1096,7 @@ pub fn down(config: &Config, options: &DownOptions, reporter: &mut Reporter) -> 
             reporter.info(&format!("removed {} and its down file", migration.path.display()));
         }
     }
+    record_snapshot(url, &mut state.client, reporter);
     let left = applied.len() - targets.len();
     reporter.info(&match left {
         0 => "the database has run no migrations now".to_string(),
@@ -890,6 +1143,27 @@ pub fn status(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option
             line(&mut out, "database", &migrations::redact(url));
             let state = database_state(config, &plan.migrations, reporter)?;
             line(&mut out, "", &format!("{} migration{} applied", state.applied, plural(state.applied)));
+            let mut state = state;
+            let has_snapshot = migrations::snapshot(&mut state.client, "migrations").ok().flatten().is_some();
+            if !live::available() {
+                line(&mut out, "", "drift not checked: pg_dump not found (PGC_PG_DUMP)");
+            } else if !has_snapshot {
+                line(&mut out, "", "drift not checked: no record of the schema yet (`pgc schema drift`)");
+            } else if let Some(drift) = find_drift(url, &plan.migrations, &mut state, reporter) {
+                let count = statement_count(&drift.changes());
+                if count == 0 {
+                    line(&mut out, "", "no drift");
+                } else {
+                    line(
+                        &mut out,
+                        "",
+                        &format!(
+                            "{count} change{} made outside the migrations: `pgc schema drift`",
+                            plural(count)
+                        ),
+                    );
+                }
+            }
             if state.pending.is_empty() {
                 line(&mut out, "", "up to date");
             } else {

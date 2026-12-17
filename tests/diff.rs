@@ -285,3 +285,23 @@ fn identity_columns_keep_a_named_not_null() {
          ALTER TABLE t ALTER COLUMN a ADD GENERATED ALWAYS AS IDENTITY;",
     );
 }
+
+#[test]
+fn reads_a_schema_as_pg_dump_writes_it() {
+    // pg_dump writes the casts PostgreSQL adds to defaults, and views with
+    // qualified names under an empty search path.
+    let files = "CREATE TYPE lang AS ENUM ('en', 'ru');
+                 CREATE TABLE t (id int, lang lang NOT NULL DEFAULT 'en', meta jsonb DEFAULT '{}');
+                 CREATE VIEW v AS SELECT id FROM public.t WHERE lang = 'en';";
+    let dump = "SELECT pg_catalog.set_config('search_path', '', false);
+                CREATE TYPE public.lang AS ENUM ('en', 'ru');
+                CREATE TABLE public.t (id integer, lang public.lang DEFAULT 'en'::public.lang NOT NULL,
+                    meta jsonb DEFAULT '{}'::jsonb);
+                CREATE VIEW public.v AS SELECT id FROM public.t WHERE lang = 'en';";
+    // The models remember different search paths, so only the diff is empty.
+    let diff = catalog(files).diff(&catalog(dump));
+    assert!(diff.statements.is_empty(), "{}", diff.to_sql());
+    // A cast that changes the value stays.
+    let other = files.replace("DEFAULT '{}'", "DEFAULT '{}'::json");
+    assert!(!migrate(files, &other).is_empty());
+}

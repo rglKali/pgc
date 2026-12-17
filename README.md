@@ -71,6 +71,8 @@ after the other, they must make exactly the schema the files describe.
 | `pgc schema status` | Shows what is left to do | optional |
 | `pgc schema down` | Undoes the newest migrations with their down files | yes |
 | `pgc schema squash` | Replaces the oldest migrations with one baseline | no (checks one if set) |
+| `pgc schema drift` | Finds changes made to the database outside its migrations | yes, and `pg_dump` |
+| `pgc schema dev` | Makes a development database match the schema, without migrations | yes, and `pg_dump` |
 
 Generated migrations are plain SQL in your configured style. Changes that lose data, and changes pgc
 cannot do safely by itself, come with warnings in the file and on the terminal. `apply` stops for a
@@ -94,6 +96,28 @@ replaces them, or those up to `--through VERSION`, with one baseline migration: 
 one readable script. Databases that ran the old migrations go on as before; a new database runs the
 baseline instead. Squash only migrations that every database has run. Data the old migrations inserted,
 such as seed rows, is not schema: squash lists it, to add back what a new database needs.
+
+### Drift
+
+Someone adds an index by hand to fix a slow query, and the next migration fails, or quietly keeps it.
+After `apply` and `down`, pgc records the database's schema (as `pg_dump --schema-only` writes it) in
+`pgc.snapshots`. `pgc schema drift` compares the database with that record, prints the SQL of any
+change made outside the migrations, and fails. `--revert` prints the SQL that undoes them instead;
+`--accept` keeps them, as the new record. `status` shows the count, and `apply` and `down` refuse to
+run on a database that has drifted.
+
+### Trying out a schema
+
+`pgc schema dev` makes a database match the schema files directly, with no migration file: edit
+`db/schema.sql`, run `pgc schema dev`, try the change, and generate the migration once it is right.
+It refuses a database that has run migrations, so point it at one of its own:
+
+```sh
+createdb app_dev
+pgc --db postgres:///app_dev schema dev            # or --dry-run to see the SQL
+```
+
+Changes that lose data stop it unless `--force` is given.
 
 ## Queries
 

@@ -255,6 +255,50 @@ pub fn applied(client: &mut Client) -> Result<Vec<Applied>, String> {
         .collect())
 }
 
+/// What pgc last recorded of a database's schema: the pg_dump of it, and
+/// for `pgc schema dev`, the SQL of the schema it ran.
+pub struct Snapshot {
+    pub dump: String,
+    pub schema: Option<String>,
+}
+
+/// `migrations` for what `apply` and `down` left, `dev` for `pgc schema dev`.
+pub fn snapshot(client: &mut Client, kind: &str) -> Result<Option<Snapshot>, String> {
+    let exists = client
+        .query_one("SELECT to_regclass('pgc.snapshots') IS NOT NULL", &[])
+        .map_err(|e| error_text(&e))?
+        .get::<_, bool>(0);
+    if !exists {
+        return Ok(None);
+    }
+    let row = client
+        .query_opt("SELECT dump, schema FROM pgc.snapshots WHERE kind = $1", &[&kind])
+        .map_err(|e| error_text(&e))?;
+    Ok(row.map(|row| Snapshot { dump: row.get(0), schema: row.get(1) }))
+}
+
+pub fn save_snapshot(client: &mut Client, kind: &str, snapshot: &Snapshot) -> Result<(), String> {
+    client
+        .batch_execute(
+            "CREATE SCHEMA IF NOT EXISTS pgc;
+             CREATE TABLE IF NOT EXISTS pgc.snapshots (
+                 kind text PRIMARY KEY,
+                 dump text NOT NULL,
+                 schema text,
+                 taken_at timestamptz NOT NULL DEFAULT now()
+             )",
+        )
+        .map_err(|e| error_text(&e))?;
+    client
+        .execute(
+            "INSERT INTO pgc.snapshots (kind, dump, schema) VALUES ($1, $2, $3)
+             ON CONFLICT (kind) DO UPDATE SET dump = excluded.dump, schema = excluded.schema, taken_at = now()",
+            &[&kind, &snapshot.dump, &snapshot.schema],
+        )
+        .map_err(|e| error_text(&e))?;
+    Ok(())
+}
+
 /// Runs a migration's up file and records it, in one transaction unless
 /// the file says otherwise. Returns the error and the byte offset in the
 /// file it points at.

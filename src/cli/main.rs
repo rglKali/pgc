@@ -81,6 +81,8 @@ Examples:
   pgc schema apply                 generate if needed, then run new migrations
   pgc schema down --discard        undo the newest migration and delete its files
   pgc schema squash                replace the migrations with one baseline
+  pgc schema drift                 changes made to the database by hand
+  pgc schema dev                   make a development database match the schema
   pgc schema check                 for CI: fail if a migration is missing";
 
 const QUERY_LONG_ABOUT: &str = "\
@@ -353,6 +355,56 @@ Each down file is checked too: run after its up file, it must give back the
 schema from before it.")]
     Check,
 
+    /// Find changes made to the database outside its migrations
+    #[command(long_about = "\
+Find changes made to the database outside its migrations, such as a column
+added or an index dropped by hand. Prints the SQL of the changes, and fails if
+there are any. Read-only, unless --accept. `pgc schema status` shows the count.
+
+After `pgc schema apply` or `down` change a database, pgc records its schema,
+as pg_dump writes it, in the table pgc.snapshots. Drift compares the database
+with that record, so it is exact. apply and down also refuse to run on a
+database that has drifted, so that hand changes are not taken in silently.
+
+Without a record yet, as for a database migrated before pgc kept one, drift
+compares with what the applied migrations make. That is approximate:
+PostgreSQL rewrites some expressions, such as adding casts to defaults, which
+can show as changes. Once you have checked them, --accept records the
+database as it is.
+
+The live schema is read with pg_dump --schema-only, from PostgreSQL's client
+tools; set PGC_PG_DUMP to use another pg_dump. Owners and privileges are not
+compared.")]
+    Drift {
+        /// Print the SQL that undoes the changes, instead of the changes.
+        #[arg(long, conflicts_with = "accept")]
+        revert: bool,
+        /// Record the database's schema as it is, so that drift is counted from here.
+        #[arg(long)]
+        accept: bool,
+    },
+
+    /// Make a development database match the schema files, without migrations
+    #[command(long_about = "\
+Make a development database match the schema files directly: compare its live
+schema with the files, and run the difference, in one transaction. No
+migration is written; for trying out schema changes before generating one.
+
+Refuses a database that has run migrations (one with pgc.migrations records),
+so it cannot touch an environment that migrations manage: use a database of
+its own, such as `createdb app_dev`. Changes that lose data, such as dropping a
+column, stop it unless --force is given.
+
+The live schema is read with pg_dump --schema-only, as in `pgc schema drift`.")]
+    Dev {
+        /// Print the SQL it would run, without running it.
+        #[arg(long)]
+        dry_run: bool,
+        /// Run even when the changes lose data.
+        #[arg(long)]
+        force: bool,
+    },
+
     /// Replace the oldest migrations with one baseline migration
     #[command(long_about = "\
 Replace the migrations up to --through (by default, all of them) with one
@@ -545,6 +597,13 @@ fn main() -> ExitCode {
                     }
                     SchemaCommand::Status => schema::status(&config, verbose, &mut reporter),
                     SchemaCommand::Check => schema::check(&config, verbose, &mut reporter),
+                    SchemaCommand::Drift { revert, accept } => {
+                        schema::drift(&config, &schema::DriftOptions { revert, accept }, &mut reporter)
+                    }
+                    SchemaCommand::Dev { dry_run, force } => {
+                        let options = schema::DevOptions { dry_run, force, verbose };
+                        schema::dev(&config, &options, &mut reporter)
+                    }
                     SchemaCommand::Squash { through, dry_run } => {
                         let options = schema::SquashOptions { through: through.as_deref(), dry_run };
                         schema::squash(&config, &options, &mut reporter)

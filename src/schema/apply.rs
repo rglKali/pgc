@@ -633,7 +633,8 @@ impl Applier<'_> {
                     continue;
                 }
                 ColumnConstraintKind::Default(value) => {
-                    column.default = Some(value.clone());
+                    let column_type = column.data_type.clone();
+                    table.columns[index].default = Some(self.plain_default(value, &column_type));
                     continue;
                 }
                 ColumnConstraintKind::Generated { expr, storage } => {
@@ -674,6 +675,22 @@ impl Applier<'_> {
 
     /// Resolves a column type; for `serial` and friends, also returns the
     /// integer type to create a sequence of.
+    /// A default without a cast of a string to the column's own type, which
+    /// changes nothing: `'en'::lang` on a `lang` column is `'en'`. PostgreSQL
+    /// adds such casts, so pg_dump has them where the SQL that made the
+    /// column may not.
+    fn plain_default(&mut self, value: &Expr, column_type: &DataType) -> Expr {
+        if let ExprKind::Cast { expr, data_type } = &value.kind
+            && matches!(expr.kind, ExprKind::Literal(ast::Literal::String(_)))
+        {
+            let cast = self.resolve_type(data_type);
+            if cast.name == column_type.name && cast.array_dims.len() == column_type.array_dims.len() {
+                return (**expr).clone();
+            }
+        }
+        value.clone()
+    }
+
     fn column_type(&mut self, data_type: &DataType) -> (DataType, Option<&'static str>) {
         let plain = data_type.modifiers.is_empty() && data_type.array_dims.is_empty() && !data_type.setof;
         if let [name] = &data_type.name.0[..]
@@ -2067,7 +2084,10 @@ impl Applier<'_> {
     fn alter_column(&mut self, table: &mut Table, index: usize, action: &AlterColumnAction) -> R<()> {
         let column_name = table.columns[index].name.clone();
         match action {
-            AlterColumnAction::SetDefault(value) => table.columns[index].default = Some(value.clone()),
+            AlterColumnAction::SetDefault(value) => {
+                let column_type = table.columns[index].data_type.clone();
+                table.columns[index].default = Some(self.plain_default(value, &column_type));
+            }
             AlterColumnAction::DropDefault => table.columns[index].default = None,
             AlterColumnAction::SetNotNull => {
                 table.columns[index].not_null = true;
