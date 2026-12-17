@@ -123,11 +123,14 @@ impl Variables {
 /// Analyses SQL in a PL/pgSQL function: a name that is not a column is
 /// looked for in `variables`, and one that is both is ambiguous, as
 /// PostgreSQL has it by default (`plpgsql.variable_conflict = error`).
+///
+/// Names that do not exist, or are ambiguous, do not stop the analysis:
+/// they are the errors that come with the result, so that each is found.
 pub fn analyze_with(
     catalog: &Catalog,
     statement: &Statement,
     variables: &Variables,
-) -> Result<Analysis, Error> {
+) -> (Result<Analysis, Error>, Vec<Error>) {
     let mut analyzer = Analyzer::new(catalog);
     analyzer.variables = Some(variables);
     analyzer.ctes.push(variables.tables.clone());
@@ -136,8 +139,12 @@ pub fn analyze_with(
         .iter()
         .map(|ty| Some(Param { name: None, ty: ty.clone(), nullable: true }))
         .collect();
-    let columns = analyzer.statement(statement)?;
-    Ok(Analysis { params: vec![], columns, one_row: one_row(statement) })
+    let result = analyzer.statement(statement).map(|columns| Analysis {
+        params: vec![],
+        columns,
+        one_row: one_row(statement),
+    });
+    (result, analyzer.name_errors.into_inner())
 }
 
 impl Error {
@@ -324,6 +331,9 @@ struct Analyzer<'a> {
     outputs: Vec<Vec<Column>>,
     /// In PL/pgSQL, the function's variables.
     variables: Option<&'a Variables>,
+    /// In PL/pgSQL, names that do not exist or are ambiguous: the analysis
+    /// goes on, to find them all.
+    name_errors: std::cell::RefCell<Vec<Error>>,
 }
 
 fn error<T>(message: impl Into<String>, span: Span) -> R<T> {
@@ -368,6 +378,7 @@ impl<'a> Analyzer<'a> {
             ctes: Vec::new(),
             outputs: Vec::new(),
             variables: None,
+            name_errors: Default::default(),
         }
     }
 
@@ -388,15 +399,25 @@ impl<'a> Analyzer<'a> {
     /// A column that is also a variable cannot be told from it.
     fn not_a_variable(&self, column: &str, span: Span) -> R<()> {
         if self.variable(column).is_some() {
-            return error(
+            self.bad_name(
                 format!(
                     "{column} is ambiguous: it is both a column and a variable; qualify the column with its \
                      table, or rename the variable"
                 ),
                 span,
-            );
+            )?;
         }
         Ok(())
+    }
+
+    /// A wrong name: in PL/pgSQL, noted, and the analysis goes on with a
+    /// value of unknown type; in queries, the error.
+    fn bad_name(&self, message: String, span: Span) -> R<Typed> {
+        if self.variables.is_some() {
+            self.name_errors.borrow_mut().push(Error { message, span });
+            return Ok(Typed { ty: Type::Unknown, nullable: true });
+        }
+        error(message, span)
     }
 
     // ------------------------------------------------------------ statements
@@ -954,6 +975,13 @@ impl<'a> Analyzer<'a> {
     /// A table, view or common table expression by name.
     fn relation(&mut self, name: &ObjectName, span: Span) -> R<Relation> {
         let parts: Vec<&str> = name.0.iter().map(|i| i.name.as_str()).collect();
+        // The whole name, `schema.table`, where it is written.
+        let span = match (name.0.first(), name.0.last()) {
+            (Some(first), Some(last)) if first.span.end > 0 && last.span.end >= first.span.start => {
+                Span { start: first.span.start, end: last.span.end }
+            }
+            _ => span,
+        };
         if let [single] = parts[..] {
             for frame in self.ctes.iter().rev() {
                 if let Some((cte, columns)) = frame.iter().rev().find(|(cte, _)| cte == single) {
@@ -994,8 +1022,12 @@ impl<'a> Analyzer<'a> {
             }
             return Ok(Relation { name: object.to_string(), table: Some(qualified), columns });
         }
-        let names = found.tables.keys().chain(found.views.keys()).map(String::as_str);
-        error(format!("relation {name} does not exist{}", crate::suggest::hint(object, names)), span)
+        // Suggestions are spelled as the name was: `tg.pages` for `tg.pagez`.
+        let qualify = |n: &String| if parts.len() == 2 { format!("{schema}.{n}") } else { n.clone() };
+        let names: Vec<String> = found.tables.keys().chain(found.views.keys()).map(qualify).collect();
+        let written = qualify(&object.to_string());
+        let hint = crate::suggest::hint(&written, names.iter().map(String::as_str));
+        error(format!("relation {name} does not exist{hint}"), span)
     }
 
     fn find_relation(&self, name: &ObjectName) -> Option<&Relation> {
@@ -1109,13 +1141,15 @@ impl<'a> Analyzer<'a> {
             };
             return match fields.iter().find(|c| c.name == *field) {
                 Some(found) => Ok(Some(Typed { ty: found.ty.clone(), nullable: true })),
-                None => error(
-                    format!(
-                        "record {record} has no field {field}{}",
-                        crate::suggest::hint(field, fields.iter().map(|c| c.name.as_str()))
-                    ),
-                    span,
-                ),
+                None => self
+                    .bad_name(
+                        format!(
+                            "record {record} has no field {field}{}",
+                            crate::suggest::hint(field, fields.iter().map(|c| c.name.as_str()))
+                        ),
+                        span,
+                    )
+                    .map(Some),
             };
         }
         Ok(self.variable(field).map(|v| Typed { ty: v.ty.clone(), nullable: true }))
@@ -1174,7 +1208,7 @@ impl<'a> Analyzer<'a> {
                     .flat_map(|scope| scope.relations.iter())
                     .flat_map(|r| r.columns.iter().map(|c| c.name.as_str()))
                     .collect();
-                error(
+                self.bad_name(
                     format!("column {column} does not exist{}", crate::suggest::hint(column, in_scope)),
                     span,
                 )

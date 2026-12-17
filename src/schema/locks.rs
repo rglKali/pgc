@@ -37,14 +37,15 @@ fn note(before: &Catalog, kind: &StatementKind) -> Option<String> {
             Some(if table.partition_by.is_some() {
                 format!(
                     "blocks writes to {0} and its partitions until the index is built. On large tables, \
-                     create it `on only` {0}, build it on each partition with `create index concurrently` \
+                     create it `on only` {0}, build it on each partition with `create index concurrently if not exists` \
                      in migrations of their own, and attach those with `alter index ... attach partition`.",
                     table.name
                 )
             } else {
                 format!(
                     "blocks writes to {} until the index is built. On a large table, build it with \
-                     `create index concurrently`, in a migration of its own, which does not.",
+                     `create index concurrently if not exists`, in a migration of its own, which does not \
+                     (`if not exists`, so that it can run again if it fails).",
                     table.name
                 )
             })
@@ -83,7 +84,7 @@ fn action_note(table: &Table, action: &AlterTableAction) -> Option<String> {
                 TableConstraintKind::NotNull(column) => Some(not_null(name, &column.name)),
                 TableConstraintKind::Unique { .. } | TableConstraintKind::PrimaryKey { .. } => Some(format!(
                     "builds an index while writes to {name} are blocked. On a large table, build a unique \
-                     index first, with `create unique index concurrently` in a migration of its own, then \
+                     index first, with `create unique index concurrently if not exists` in a migration of its own, then \
                      add the constraint `using index`."
                 )),
                 TableConstraintKind::Exclude { .. } => {
@@ -120,7 +121,8 @@ fn action_note(table: &Table, action: &AlterTableAction) -> Option<String> {
 
 fn not_null(table: &QualifiedName, column: &str) -> String {
     format!(
-        "reads every row of {table} while reads and writes are blocked. On a large table, first add \
+        "fails if {column} is null in any row: fill those first. Reads every row of {table} while reads and \
+         writes are blocked. On a large table, first add \
          `check ({column} is not null) not valid` and validate it, in earlier migrations: `set not null` \
          then uses the check instead of reading the table."
     )

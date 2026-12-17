@@ -14,6 +14,10 @@ use crate::schema::{Catalog, QualifiedName};
 pub struct Finding {
     pub message: String,
     pub span: Span,
+    /// PostgreSQL rejects the function when it is created with its body
+    /// checked: bad syntax, an unknown variable, a RAISE with the wrong
+    /// number of values. Other findings fail only when the code runs.
+    pub at_create: bool,
 }
 
 /// Checks the body of `function`, a PL/pgSQL function, given as `body`.
@@ -21,7 +25,7 @@ pub struct Finding {
 pub fn check(catalog: &Catalog, function: &CreateFunction, body: &str) -> Vec<Finding> {
     let block = match parse(body) {
         Ok(block) => block,
-        Err(error) => return vec![Finding { message: error.message, span: error.span }],
+        Err(error) => return vec![Finding { message: error.message, span: error.span, at_create: true }],
     };
     let trigger = matches!(&function.returns, Some(FunctionReturns::Type(t)) if t.name.name() == "trigger");
     // A trigger function is checked with the rows of each table whose
@@ -41,9 +45,11 @@ pub fn check(catalog: &Catalog, function: &CreateFunction, body: &str) -> Vec<Fi
         checker.block(&block);
         for mut finding in checker.found {
             if let Some(name) = &name
-                && (finding.message.starts_with("record new ") || finding.message.starts_with("record old "))
+                && let Some(record @ ("new" | "old")) =
+                    finding.message.strip_prefix("record ").and_then(|m| m.split(' ').next())
             {
-                finding.message = format!("{}, a row of {name}", finding.message);
+                let rest = &finding.message["record ".len() + record.len()..];
+                finding.message = format!("record {record} (a row of {name}){rest}");
             }
             if !found.contains(&finding) {
                 found.push(finding);
@@ -175,7 +181,11 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn report(&mut self, message: impl Into<String>, span: Span) {
-        self.found.push(Finding { message: message.into(), span });
+        self.found.push(Finding { message: message.into(), span, at_create: false });
+    }
+
+    fn reject(&mut self, message: impl Into<String>, span: Span) {
+        self.found.push(Finding { message: message.into(), span, at_create: true });
     }
 
     /// Runs `f` in a scope of its own: declarations in it end with it.
@@ -336,7 +346,7 @@ impl Checker<'_> {
                             1 => "1 value follows it".to_string(),
                             n => format!("{n} values follow it"),
                         };
-                        self.report(
+                        self.reject(
                             format!("too {many} values for RAISE: its message has {wanted} %, and {given}"),
                             *span,
                         );
@@ -458,7 +468,7 @@ impl Checker<'_> {
     fn unknown_variable(&mut self, target: &Name) {
         let names: Vec<&str> = self.scope.variables.names.iter().map(|v| v.name.as_str()).collect();
         let hint = crate::suggest::hint(&target.parts[0], names);
-        self.report(format!("{} is not a known variable{hint}", target.parts[0]), target.span);
+        self.reject(format!("{} is not a known variable{hint}", target.parts[0]), target.span);
     }
 
     /// An expression: PL/pgSQL runs it as `select expression`.
@@ -484,9 +494,35 @@ impl Checker<'_> {
             Ok(parsed) => parsed,
             Err(error) => {
                 // What pgc's parser does not handle is not a mistake.
-                if error.kind == ErrorKind::Syntax && (!statement || is_dml(text)) {
-                    let span = Span { start: shift(error.offset), end: shift(error.offset) };
-                    self.report(error.message, span);
+                // A statement whose first word is no SQL is a mistake too,
+                // such as `retrun 1`.
+                let first_word = statement && error.offset == text.len() - text.trim_start().len();
+                if error.kind == ErrorKind::Syntax && (!statement || is_dml(text) || first_word) {
+                    let mut span = Span { start: shift(error.offset), end: shift(error.offset) };
+                    let mut message = error.message;
+                    // The SQL ends where PL/pgSQL took over: name what
+                    // follows it in the body, such as `then`.
+                    if let Some(expected) = message.strip_suffix(", found end of input") {
+                        let rest = &self.body[span.start.min(self.body.len())..];
+                        let skipped = rest.len() - rest.trim_start().len();
+                        let next: String =
+                            rest.trim_start().chars().take_while(|c| !c.is_whitespace()).take(40).collect();
+                        if !next.is_empty() {
+                            span =
+                                Span { start: span.start + skipped, end: span.start + skipped + next.len() };
+                            message = format!("{expected}, found `{next}`");
+                        }
+                    }
+                    // Mark the word it is at, not just where it starts.
+                    if span.start == span.end {
+                        let word = self.body[span.start.min(self.body.len())..]
+                            .chars()
+                            .take_while(|c| c.is_alphanumeric() || *c == '_')
+                            .map(char::len_utf8)
+                            .sum::<usize>();
+                        span.end += word;
+                    }
+                    self.reject(message, span);
                 }
                 return None;
             }
@@ -494,7 +530,12 @@ impl Checker<'_> {
         if !is_dml(text) {
             return None;
         }
-        match analyze_with(self.catalog, &parsed, &self.scope.variables) {
+        let (result, name_errors) = analyze_with(self.catalog, &parsed, &self.scope.variables);
+        for error in name_errors {
+            let span = Span { start: shift(error.span.start), end: shift(error.span.end) };
+            self.report(error.message, span);
+        }
+        match result {
             Ok(analysis) => Some(analysis.columns),
             Err(error) if error.is_inference_gap() => None,
             Err(error) => {

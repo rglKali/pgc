@@ -215,7 +215,9 @@ async def get_user(conn: Connection, *, email: str) -> GetUserRow | None: ...
 `plpgsql` reads the body of every PL/pgSQL function and checks its expressions and queries against
 the schema, as PostgreSQL would when the function runs: `new` and `old` are the rows of the tables
 whose triggers call it. A trigger that sets a renamed column fails `pgc check`, not the first update
-in production. Dynamic SQL (`execute`) is not checked.
+in production. Dynamic SQL (`execute`) is not checked. What PostgreSQL would refuse when it creates the
+function, such as a syntax error, stops every `pgc schema` command, since migrations create functions
+with `check_function_bodies` off.
 
 Silence a finding with `-- noqa` or `-- noqa: rule` on its line, or a rule with `[lint] ignore` in
 `pgc.toml`.

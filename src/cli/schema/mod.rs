@@ -20,10 +20,13 @@ use migrations::Migration;
 pub fn load(sources: &[Source], verbose: bool, quiet: bool, reporter: &mut Reporter) -> Option<Catalog> {
     let mut catalog = Catalog::new();
     let mut ignored: Vec<(String, usize)> = Vec::new();
+    let mut parsed = Vec::new();
     for source in sources {
         let statements =
             pgc::parse(&source.text).map_err(|error| reporter.parse_error(source, &error)).ok()?;
-        for statement in &statements {
+        parsed.push((source, statements));
+        let statements = &parsed.last().unwrap().1;
+        for statement in statements {
             let notes = match catalog.apply(statement) {
                 Ok(notes) => notes,
                 Err(error) => {
@@ -52,7 +55,45 @@ pub fn load(sources: &[Source], verbose: bool, quiet: bool, reporter: &mut Repor
         }
         reporter.message("note", &message);
     }
+    if !functions_valid(&catalog, &parsed, reporter) {
+        return None;
+    }
     Some(catalog)
+}
+
+/// Whether the PL/pgSQL functions of the pending migrations are ones
+/// PostgreSQL would create; reports those it would not.
+fn pending_functions_valid(all: &[Migration], pending: &[&Migration], reporter: &mut Reporter) -> bool {
+    let Some(catalog) = replay(all, reporter) else { return false };
+    let mut parsed = Vec::new();
+    for migration in pending {
+        let Ok(statements) = pgc::parse(&migration.source.text) else { continue };
+        parsed.push((&migration.source, statements));
+    }
+    functions_valid(&catalog, &parsed, reporter)
+}
+
+/// Reports what PostgreSQL would reject in PL/pgSQL functions when it
+/// creates them, which migrations do not let it check (`set
+/// check_function_bodies = false`): returns whether there was none.
+/// What fails only when the code runs is for `pgc lint`.
+fn functions_valid(
+    catalog: &Catalog,
+    parsed: &[(&Source, Vec<pgc::ast::Statement>)],
+    reporter: &mut Reporter,
+) -> bool {
+    let mut valid = true;
+    for (source, statements) in parsed {
+        for statement in statements {
+            for finding in pgc::plpgsql::check_in_file(catalog, &source.text, statement) {
+                if finding.at_create {
+                    reporter.error_at(source, &finding.message, finding.span);
+                    valid = false;
+                }
+            }
+        }
+    }
+    valid
 }
 
 /// The schema the schema files describe, for generating code: statements
@@ -166,9 +207,19 @@ pub fn show(
 pub fn diff(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
     let plan = plan(config, verbose, reporter)?;
     show_warnings(&plan.changes, reporter);
-    let sql = if plan.changes.statements.is_empty() { String::new() } else { styled(config, &plan.changes) };
+    let sql = if plan.changes.statements.is_empty() {
+        String::new()
+    } else {
+        with_lock_notes(config, &plan.current, &plan.changes)
+    };
+    let notes: Vec<serde_json::Value> =
+        pgc::schema::locks::lock_notes(&plan.current, &plan.changes.statements)
+            .into_iter()
+            .map(|(index, note)| serde_json::json!({ "statement": index + 1, "note": note }))
+            .collect();
     reporter.set("statements", statement_count(&plan.changes));
     reporter.set("sql", &sql);
+    reporter.set("lock_notes", notes);
     if plan.changes.statements.is_empty() {
         reporter.info(&format!(
             "no changes: {} makes the schema in {}",
@@ -320,10 +371,14 @@ fn write_migration(
         .map_err(|e| reporter.error(&format!("{}: {e}", config.migrations.display())))
         .ok()?;
     let mut version = migrations::new_version();
-    // Two in the same second, as from a script.
+    // After every migration there is: two in the same second, as from a
+    // script, or one whose version is ahead of the clock.
     let existing = migrations::list(&config.migrations).unwrap_or_default();
-    while existing.iter().any(|m| m.version >= version) {
-        version = (version.parse::<u64>().unwrap_or(0) + 1).to_string();
+    if let Some(latest) = existing.iter().map(|m| &m.version).max_by(|a, b| migrations::version_order(a, b))
+        && migrations::version_order(latest, &version) != std::cmp::Ordering::Less
+        && let Ok(number) = latest.parse::<u64>()
+    {
+        version = (number + 1).to_string();
     }
     let up = config.migrations.join(format!("{version}_{name}.up.sql"));
     let down = config.migrations.join(format!("{version}_{name}.down.sql"));
@@ -593,10 +648,25 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
     let mut migrations = plan.migrations;
     let url = config.database_url.as_deref().unwrap_or_default();
     // Everything that can stop apply is checked before it writes a migration:
-    // a database that drifted, and roles that the server does not have.
+    // a database that drifted, roles that the server does not have, indexes
+    // a failed `concurrently` left, and functions PostgreSQL would reject.
     let mut checked = None;
     if !dry_run && (generate || plan.changes.statements.is_empty()) {
         let mut state = database_state(config, &migrations, reporter)?;
+        let invalid = migrations::invalid_indexes(&mut state.client).map_err(|e| reporter.error(&e)).ok()?;
+        if !invalid.is_empty() {
+            reporter.error(&format!(
+                "stopped: nothing was applied, as {}",
+                migrations::invalid_message(&invalid)
+            ));
+            return None;
+        }
+        let pending: Vec<&Migration> = state.pending.iter().map(|&i| &migrations[i]).collect();
+        if !pending_functions_valid(&migrations, &pending, reporter) {
+            reporter
+                .error("stopped: nothing was applied, as a migration has a function PostgreSQL would reject");
+            return None;
+        }
         let mut statements: Vec<_> = state
             .pending
             .iter()
@@ -677,6 +747,14 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
             "stopped: nothing was applied, as {} for a review",
             if waiting.len() == 1 { "a migration waits" } else { "migrations wait" },
         ));
+        return None;
+    }
+    // Function bodies that PostgreSQL would reject: migrations turn its
+    // check off. Only migrations still to run are checked, as applied ones
+    // cannot change. Checked again for --dry-run, and for a new migration.
+    let pending: Vec<&Migration> = state.pending.iter().map(|&i| &migrations[i]).collect();
+    if !pending_functions_valid(&migrations, &pending, reporter) {
+        reporter.error("stopped: nothing was applied, as a migration has a function PostgreSQL would reject");
         return None;
     }
     if dry_run {
@@ -879,6 +957,11 @@ pub fn drift(config: &Config, options: &DriftOptions, reporter: &mut Reporter) -
         reporter.info("recorded the database's schema as it is: drift is now counted from here");
         return Some(String::new());
     }
+    let invalid = migrations::invalid_indexes(&mut state.client).map_err(|e| reporter.error(&e)).ok()?;
+    reporter.set("invalid_indexes", &invalid);
+    if !invalid.is_empty() {
+        reporter.error(&migrations::invalid_message(&invalid));
+    }
     let drift = find_drift(url, &migrations, &mut state, reporter)?;
     let changes = drift.changes();
     let count = statement_count(&changes);
@@ -890,7 +973,9 @@ pub fn drift(config: &Config, options: &DriftOptions, reporter: &mut Reporter) -
         "the schema its applied migrations make (pgc has no record of it yet)"
     };
     if count == 0 {
-        reporter.info(&format!("no drift: the database matches {compared}"));
+        if invalid.is_empty() {
+            reporter.info(&format!("no drift: the database matches {compared}"));
+        }
         return Some(String::new());
     }
     let mut message = format!("the database has {count} change{} compared with {compared}.", plural(count));
@@ -1410,10 +1495,22 @@ pub fn status(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option
                     );
                 }
             }
+            let invalid = migrations::invalid_indexes(&mut state.client).unwrap_or_default();
+            for index in &invalid {
+                line(
+                    &mut out,
+                    "",
+                    &format!("index {index} is invalid: a `create index concurrently` did not finish"),
+                );
+            }
+            if !invalid.is_empty() {
+                reporter.warn(&migrations::invalid_message(&invalid));
+            }
             reporter.set(
                 "database",
                 serde_json::json!({
                     "url": migrations::redact(url),
+                    "invalid_indexes": invalid,
                     "applied": state.applied,
                     "pending": state.pending.iter().map(|&i| plan.migrations[i].id()).collect::<Vec<_>>(),
                     "edited": state.edited.iter().map(|&i| plan.migrations[i].id()).collect::<Vec<_>>(),

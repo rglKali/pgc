@@ -147,7 +147,8 @@ or a RAISE with the wrong number of values fails only when the function runs: in
 first insert or update that fires the trigger. pgc reads the body and checks every expression and \
 query in it against the schema, with the function's variables, and `new` and `old` as the rows of \
 each table whose triggers call it. Dynamic SQL (`execute`) is not checked. Fix the body; if pgc is \
-wrong, end the line in the body with `-- noqa: plpgsql`.",
+wrong, end the line in the body with `-- noqa: plpgsql`. What PostgreSQL would refuse when it creates \
+the function, such as bad syntax, also stops the `pgc schema` commands.",
         fixable: false,
     },
 ];
@@ -217,39 +218,13 @@ impl<'a> Linter<'a> {
             self.limit(query);
         }
         self.schema(statement);
-        if let StatementKind::CreateFunction(function) = &statement.kind {
-            self.plpgsql(function, statement.span);
-        }
+        self.plpgsql(statement);
     }
 
     /// Checks the body of a PL/pgSQL function, at its place in the file.
-    fn plpgsql(&mut self, function: &crate::ast::CreateFunction, span: Span) {
-        let is_plpgsql = function.language.as_ref().is_some_and(|l| l.name.eq_ignore_ascii_case("plpgsql"));
-        let Some(crate::ast::FunctionBody::Source { definition, .. }) = &function.body else { return };
-        if !is_plpgsql {
-            return;
-        }
-        // The string token that holds the body, and where each byte of the
-        // body is in the file.
-        let Some(token) = self.tokens.iter().find(|t| {
-            t.span.start >= span.start
-                && t.span.end <= span.end
-                && matches!(&t.kind, crate::lexer::TokenKind::String(text) if text == definition)
-        }) else {
-            return;
-        };
-        let raw = &self.source[token.span.start..token.span.end];
-        let offsets = body_offsets(raw, token.span.start);
-        let at = |offset: usize| offsets.get(offset).copied().unwrap_or(token.span.end);
-        let mut found = Vec::new();
-        for finding in crate::plpgsql::check(self.catalog, function, definition) {
-            let span =
-                Span { start: at(finding.span.start), end: at(finding.span.end).max(at(finding.span.start)) };
-            found.push((finding.message, span));
-        }
-        let name = function.name.name().to_string();
-        for (message, span) in found {
-            self.report("plpgsql", format!("in {name}(): {message}"), span, vec![]);
+    fn plpgsql(&mut self, statement: &Statement) {
+        for finding in crate::plpgsql::check_in_file(self.catalog, self.source, statement) {
+            self.report("plpgsql", finding.message, finding.span, vec![]);
         }
     }
 
@@ -630,26 +605,6 @@ impl<'a> Linter<'a> {
 }
 
 /// A type as people write it: `integer` rather than `pg_catalog.int4`.
-/// Where each byte of a string's value is in the file, for a string token
-/// at `start`: `$$` strings hold their value as it is, and quoted ones
-/// double their quotes. One more offset, for the end of the value.
-fn body_offsets(raw: &str, start: usize) -> Vec<usize> {
-    if let Some(tag) = raw.strip_prefix('$') {
-        let open = tag.find('$').map_or(1, |i| i + 2);
-        return (0..=raw.len() - 2 * open).map(|i| start + open + i).collect();
-    }
-    let open = raw.find('\'').map_or(0, |i| i + 1);
-    let bytes = raw.as_bytes();
-    let mut offsets = Vec::new();
-    let mut i = open;
-    while i < raw.len().saturating_sub(1) {
-        offsets.push(start + i);
-        i += if bytes[i] == b'\'' { 2 } else { 1 };
-    }
-    offsets.push(start + raw.len() - 1);
-    offsets
-}
-
 fn type_name(data_type: &crate::ast::DataType) -> String {
     let text = data_type.to_string();
     let text = text.strip_prefix("pg_catalog.").unwrap_or(&text);

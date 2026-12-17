@@ -323,6 +323,38 @@ pub fn applied(client: &mut Client) -> Result<Vec<Applied>, String> {
         .collect())
 }
 
+/// The indexes that a `create index concurrently` left invalid, when it
+/// failed or was stopped: PostgreSQL does not use them, pg_dump leaves them
+/// out, and `if not exists` takes them for done.
+pub fn invalid_indexes(client: &mut Client) -> Result<Vec<String>, String> {
+    let rows = client
+        .query(
+            "select format('%I.%I', n.nspname, c.relname) from pg_index i \
+             join pg_class c on c.oid = i.indexrelid join pg_namespace n on n.oid = c.relnamespace \
+             where not i.indisvalid and n.nspname not in ('pg_catalog', 'information_schema') order by 1",
+            &[],
+        )
+        .map_err(|e| error_text(&e))?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
+/// Says what to do about invalid indexes.
+pub fn invalid_message(indexes: &[String]) -> String {
+    let list = indexes.join(", ");
+    let drops: Vec<String> = indexes.iter().map(|i| format!("drop index concurrently {i};")).collect();
+    format!(
+        "{} invalid: a `create index concurrently` failed or was stopped, so PostgreSQL does not use {}, \
+         pg_dump leaves {} out, and `if not exists` would take {} for done. Drop {} and run its \
+         migration again:\n  {}",
+        if indexes.len() == 1 { format!("index {list} is") } else { format!("indexes {list} are") },
+        if indexes.len() == 1 { "it" } else { "them" },
+        if indexes.len() == 1 { "it" } else { "them" },
+        if indexes.len() == 1 { "it" } else { "them" },
+        if indexes.len() == 1 { "it" } else { "them" },
+        drops.join("\n  ")
+    )
+}
+
 /// What pgc last recorded of a database's schema: the pg_dump of it, and
 /// for `pgc schema dev`, the SQL of the schema it ran.
 pub struct Snapshot {

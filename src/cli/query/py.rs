@@ -304,7 +304,11 @@ fn module_body(
             Kind::One => {
                 body.push_str(&await_call("fetchrow", "r = "));
                 if analysis.one_row {
-                    body.push_str("    assert r is not None  # It always returns one row.\n");
+                    // Not `assert`, which `python -O` leaves out.
+                    body.push_str(&format!(
+                        "    if r is None:\n        raise RuntimeError(\"{} returned no row, though it always returns one\")\n",
+                        query.name
+                    ));
                 } else {
                     body.push_str("    if r is None:\n        return None\n");
                 }

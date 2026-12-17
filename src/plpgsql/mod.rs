@@ -13,7 +13,7 @@ mod check;
 
 pub use check::{Finding, check};
 
-use crate::ast::Span;
+use crate::ast::{FunctionBody, Span, StatementKind as SqlStatementKind};
 use crate::lexer::{Token, TokenKind as T, tokenize};
 
 /// What is wrong in a body, and where: `span` is relative to the body.
@@ -170,6 +170,66 @@ pub enum LoopKind {
         targets: Vec<Name>,
         array: Sql,
     },
+}
+
+/// Checks the body of a statement that creates a PL/pgSQL function, with
+/// the spans of the findings in `source`, the text the statement is in,
+/// and their messages naming the function. Other statements have none.
+pub fn check_in_file(
+    catalog: &crate::schema::Catalog,
+    source: &str,
+    statement: &crate::ast::Statement,
+) -> Vec<Finding> {
+    let SqlStatementKind::CreateFunction(function) = &statement.kind else { return vec![] };
+    let plpgsql = function.language.as_ref().is_some_and(|l| l.name.eq_ignore_ascii_case("plpgsql"));
+    let Some(FunctionBody::Source { definition, .. }) = &function.body else { return vec![] };
+    if !plpgsql {
+        return vec![];
+    }
+    // The string token that holds the body, and where each byte of the body
+    // is in the file.
+    let text = &source[statement.span.start..statement.span.end];
+    let Ok(tokens) = tokenize(text) else { return vec![] };
+    let Some(token) = tokens.iter().find(|t| matches!(&t.kind, T::String(value) if value == definition))
+    else {
+        return vec![];
+    };
+    let start = statement.span.start + token.span.start;
+    let offsets = body_offsets(&text[token.span.start..token.span.end], start);
+    let end = statement.span.start + token.span.end;
+    let at = |offset: usize| offsets.get(offset).copied().unwrap_or(end);
+    let name = function.name.name();
+    check(catalog, function, definition)
+        .into_iter()
+        .map(|finding| Finding {
+            message: format!("in {name}(): {}", finding.message),
+            span: Span {
+                start: at(finding.span.start),
+                end: at(finding.span.end).max(at(finding.span.start)),
+            },
+            at_create: finding.at_create,
+        })
+        .collect()
+}
+
+/// Where each byte of a string's value is in the file, for a string token
+/// at `start`: `$$` strings hold their value as it is, and quoted ones
+/// double their quotes. One more offset, for the end of the value.
+fn body_offsets(raw: &str, start: usize) -> Vec<usize> {
+    if let Some(tag) = raw.strip_prefix('$') {
+        let open = tag.find('$').map_or(1, |i| i + 2);
+        return (0..=raw.len() - 2 * open).map(|i| start + open + i).collect();
+    }
+    let open = raw.find('\'').map_or(0, |i| i + 1);
+    let bytes = raw.as_bytes();
+    let mut offsets = Vec::new();
+    let mut i = open;
+    while i < raw.len().saturating_sub(1) {
+        offsets.push(start + i);
+        i += if bytes[i] == b'\'' { 2 } else { 1 };
+    }
+    offsets.push(start + raw.len() - 1);
+    offsets
 }
 
 /// Reads a function body.

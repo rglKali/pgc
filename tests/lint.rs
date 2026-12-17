@@ -146,7 +146,7 @@ fn plpgsql_that_cannot_work() {
         (
             "create function f() returns trigger language plpgsql as $$ begin new.updated_at := now(); return new; end $$;
              create trigger t before update on accounts for each row execute function f();",
-            "in f(): record new has no field updated_at, a row of public.accounts",
+            "in f(): record new (a row of public.accounts) has no field updated_at",
             "new.updated_at",
         ),
         (
@@ -173,6 +173,11 @@ fn plpgsql_that_cannot_work() {
             "create function f() returns void language plpgsql as $$ begin if true then null; end; end $$;",
             "in f(): expected IF, found `;`",
             ";",
+        ),
+        (
+            "create function f() returns int language plpgsql as $$ begin retrun 1; end $$;",
+            "in f(): expected a statement, found `retrun`",
+            "retrun",
         ),
         (
             "create function f() returns void language plpgsql as $$ begin delete from acounts; end $$;",
@@ -208,4 +213,29 @@ end
 $$;
 create trigger tr after insert on t referencing new table as inserted for each statement execute function f();";
     assert_eq!(plpgsql(sql), []);
+}
+
+#[test]
+fn plpgsql_finds_every_wrong_name() {
+    let sql = "create schema tg;
+create table tg.pages (id bigint primary key, title text not null);
+create function tg.f() returns trigger language plpgsql as $$
+begin
+    if new.titel is distinct from old.titel then
+        perform 1 from tg.pagez;
+    end if;
+    return new;
+end
+$$;
+create trigger t before update on tg.pages for each row execute function tg.f();";
+    let found: Vec<String> =
+        plpgsql(sql).into_iter().map(|(message, at)| format!("{at}: {message}")).collect();
+    assert_eq!(
+        found,
+        [
+            "new.titel: in f(): record new (a row of tg.pages) has no field titel; did you mean title?",
+            "old.titel: in f(): record old (a row of tg.pages) has no field titel; did you mean title?",
+            "tg.pagez: in f(): relation tg.pagez does not exist; did you mean tg.pages?",
+        ]
+    );
 }

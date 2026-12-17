@@ -604,10 +604,57 @@ fn gen_notes_locks_on_existing_tables() {
         .unwrap();
     let up = std::fs::read_to_string(up).unwrap();
     assert!(up.contains("-- note: rewrites public.t and its indexes"), "{up}");
-    assert!(up.contains("-- note: reads every row of public.t while reads and writes are blocked"), "{up}");
+    assert!(up.contains("-- note: fails if a is null in any row: fill those first"), "{up}");
     assert!(up.contains("-- note: blocks writes to public.t until the index is built"), "{up}");
     // A table the migration creates locks nothing anyone uses.
     assert_eq!(up.matches("-- note:").count(), 3, "{up}");
     assert!(!up.contains("pgc:review"), "notes do not wait for a review:\n{up}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn diff_shows_lock_notes() {
+    let old = "create table t (\n    id bigint primary key,\n    a int\n);\n";
+    let new = "create table t (\n    id bigint primary key,\n    a int not null\n);\n";
+    let dir = project("diff-locks", &[("db/schema.sql", new), ("db/migrations/1_t.sql", old)]);
+    let out = pgc_in(&dir, &["schema", "diff"]);
+    assert!(text(&out.stdout).contains("-- note: fails if a is null in any row"), "{}", text(&out.stdout));
+    let out = pgc_in(&dir, &["schema", "diff", "--format", "json"]);
+    let json: serde_json::Value = serde_json::from_slice(&out.stdout).unwrap();
+    assert_eq!(json["lock_notes"][0]["statement"], 1, "{json}");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn functions_postgresql_would_reject_stop_schema_commands() {
+    let schema = "create table t (id bigint primary key);\n\
+                  create function f() returns int language plpgsql as $$\nbegin\n    if 1 > then\n        return 1;\n    end if;\n    return 0;\nend\n$$;\n";
+    let dir = project("broken-body", &[("db/schema.sql", schema)]);
+    for args in [&["schema", "check"][..], &["schema", "gen", "x"]] {
+        let out = pgc_in(&dir, args);
+        assert!(!out.status.success());
+        let err = text(&out.stderr);
+        assert!(err.contains("in f(): expected an expression, found `then`"), "{err}");
+        assert!(err.contains("db/schema.sql:4:12"), "{err}");
+    }
+    // What fails only when it runs is for lint.
+    let schema = "create table t (id bigint primary key);\n\
+                  create function f() returns bigint language plpgsql as $$ begin return (select idd from t); end $$;\n";
+    std::fs::write(dir.join("db/schema.sql"), schema).unwrap();
+    assert!(pgc_in(&dir, &["schema", "gen", "x"]).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn gen_comes_after_a_migration_ahead_of_the_clock() {
+    let dir = project(
+        "ahead",
+        &[
+            ("db/schema.sql", "create table t (id bigint primary key, a int);\n"),
+            ("db/migrations/20990101000000_t.up.sql", "create table t (id bigint primary key);\n"),
+        ],
+    );
+    assert!(pgc_in(&dir, &["schema", "gen", "a"]).status.success());
+    assert!(dir.join("db/migrations/20990101000001_a.up.sql").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }

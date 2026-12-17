@@ -137,8 +137,11 @@ checked by the `plpgsql` lint rule: each expression and query goes through the q
 (`query::analyze_with`) with the function's variables in scope, as PostgreSQL has them, and an
 error where a name is both a column and a variable (`variable_conflict = error`). `new` and `old`
 are the rows of each table whose triggers call the function. What pgc cannot infer (the type of a
-function it does not know) is no finding: only what cannot work is. It is a lint rule rather than
-a schema error so that `-- noqa` can overrule it. Functions in other languages are out of scope.
+function it does not know) is no finding: only what cannot work is. What PostgreSQL would reject
+when creating the function with its body checked (syntax, unknown variables, RAISE counts:
+`Finding::at_create`) is an error in every schema command, and `apply` checks it in the migrations
+it is about to run. What fails only at run time is a lint finding, so that `-- noqa` can overrule
+it. Functions in other languages are out of scope.
 
 ### Safer migrations
 
@@ -154,6 +157,11 @@ Done: the codegen bugs (`?column?`, `int | None | None`, `:one` queries that alw
 the `-- pgc:review` gate, `apply --no-generate` and `CI`, settings flags only where they are used,
 `status` with edited migrations, `--format json`, `pgc check`, the `foreign-key-type` rule, the
 placeholder doc warning, `apply --dry-run --sql`, completions and "did you mean".
+
+From the review of 0.3.0, done: PL/pgSQL that PostgreSQL would reject at `create` stops the schema
+commands and `apply`; invalid indexes from a failed `concurrently` show in `status` and `drift` and
+stop `apply`; `schema diff` shows lock notes; every wrong name in a body is reported; no `assert` in
+generated Python.
 
 From the review of 0.2.0, done: `pgc check` finds generated code that is out of date or stale
 (`query go --check`, `query py --check`); `apply` checks drift and roles before it writes a

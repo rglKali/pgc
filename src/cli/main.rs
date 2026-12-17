@@ -501,7 +501,14 @@ refuses to run if a migration it has run was edited or removed since.
 
 Roles belong to the server, not to the schema, so pgc never creates them. If
 the migrations grant to a role, or name one in a policy, that the server does
-not have, apply stops before running anything and says how to create it.")]
+not have, apply stops before running anything and says how to create it.
+
+apply also stops before running anything if:
+  - an index is invalid, left by a `create index concurrently` that failed:
+    `if not exists` would take it for done. It says how to drop it.
+  - a migration to run has a PL/pgSQL function that PostgreSQL would reject,
+    such as one with a syntax error: migrations create functions with
+    `check_function_bodies` off, so PostgreSQL would not.")]
     Apply {
         #[command(flatten)]
         schema_setting: SchemaSetting,
