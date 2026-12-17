@@ -188,6 +188,9 @@ fn styled(config: &Config, changes: &Changes) -> String {
 fn describe_migrations(config: &Config, migrations: &[Migration]) -> String {
     match migrations.len() {
         0 => format!("{} (no migrations yet)", config.migrations.display()),
+        n if migrations[0].baseline => {
+            format!("{} ({n} migration{}, from a baseline)", config.migrations.display(), plural(n))
+        }
         n => format!("{} ({n} migration{})", config.migrations.display(), plural(n)),
     }
 }
@@ -385,8 +388,31 @@ fn database_state(
     };
     let mut client = migrations::connect(url).map_err(|e| reporter.error(&e)).ok()?;
     let applied = migrations::applied(&mut client).map_err(|e| reporter.error(&e)).ok()?;
+    // A baseline stands for every migration up to its version: a database
+    // has run either it, or those migrations.
+    let baseline = migrations.first().filter(|m| m.baseline);
+    let covered = |version: &str| {
+        baseline
+            .is_some_and(|b| migrations::version_order(version, &b.version) != std::cmp::Ordering::Greater)
+    };
     let mut ok = true;
     for done in &applied {
+        if let Some(baseline) = baseline
+            && covered(&done.version)
+        {
+            if done.version == baseline.version
+                && done.name == baseline.name
+                && done.checksum != baseline.checksum()
+            {
+                reporter.error(&format!(
+                    "{} was changed after the database ran it. Put it back as it was, \
+                     and make the change in a new migration.",
+                    baseline.path.display()
+                ));
+                ok = false;
+            }
+            continue;
+        }
         match migrations.iter().find(|m| m.version == done.version) {
             None => {
                 reporter.error(&format!(
@@ -408,13 +434,29 @@ fn database_state(
             Some(_) => {}
         }
     }
+    if let Some(baseline) = baseline
+        && !applied.iter().any(|a| a.version == baseline.version)
+        && let Some(last) = applied.iter().rfind(|a| covered(&a.version))
+    {
+        reporter.error(&format!(
+            "{} stands for every migration up to {}, but the database has only run those up to {}_{}. \
+             Run the rest with the migration files from before the squash, which version control has, \
+             then use the baseline.",
+            baseline.path.display(),
+            baseline.version,
+            last.version,
+            last.name
+        ));
+        ok = false;
+    }
     if !ok {
         return None;
     }
-    let pending = (0..migrations.len())
+    let pending: Vec<usize> = (0..migrations.len())
         .filter(|&i| !applied.iter().any(|a| a.version == migrations[i].version))
         .collect();
-    Some(DatabaseState { client, pending, applied: applied.len() })
+    let applied = migrations.len() - pending.len();
+    Some(DatabaseState { client, pending, applied })
 }
 
 pub fn apply(
@@ -498,6 +540,199 @@ pub fn apply(
     let total = state.applied + state.pending.len();
     reporter.info(&format!("the database is up to date ({total} migration{})", plural(total)));
     Some(output)
+}
+
+/// What `pgc schema squash` should do.
+pub struct SquashOptions<'a> {
+    /// The last migration to squash: its version, or its file name.
+    pub through: Option<&'a str>,
+    pub dry_run: bool,
+}
+
+pub fn squash(config: &Config, options: &SquashOptions, reporter: &mut Reporter) -> Option<String> {
+    let migrations = list_migrations(config, reporter)?;
+    let last = match options.through {
+        None => migrations.len().checked_sub(1),
+        Some(through) => {
+            let through = through.trim_end_matches(".sql").trim_end_matches(".up");
+            migrations.iter().position(|m| m.version == through || m.id() == through)
+        }
+    };
+    let Some(last) = last else {
+        match options.through {
+            None => reporter.error(&format!("no migrations to squash in {}", config.migrations.display())),
+            Some(through) => reporter.error(&format!(
+                "no migration {through} in {}: give a version, such as {}",
+                config.migrations.display(),
+                migrations.last().map_or("20260101120000".into(), |m| m.version.clone())
+            )),
+        }
+        return None;
+    };
+    let squashed = &migrations[..=last];
+    if squashed.len() == 1 && squashed[0].baseline {
+        reporter.info(&format!("nothing to squash: {} is the baseline already", squashed[0].path.display()));
+        return Some(String::new());
+    }
+    let through = &migrations[last];
+
+    // The schema they make, and what in them is not part of it.
+    let mut catalog = Catalog::new();
+    let mut left_out: Vec<(usize, &Source, pgc::ast::Span, String)> = Vec::new();
+    for (index, migration) in squashed.iter().enumerate() {
+        let source = &migration.source;
+        let statements =
+            pgc::parse(&source.text).map_err(|error| reporter.parse_error(source, &error)).ok()?;
+        for statement in &statements {
+            match catalog.apply(statement) {
+                Ok(notes) => {
+                    for note in notes.into_iter().filter(|n| n.kind == NoteKind::Ignored) {
+                        left_out.push((index, source, note.span, note.message));
+                    }
+                }
+                Err(error) => {
+                    reporter.schema_error(source, &error);
+                    return None;
+                }
+            }
+        }
+    }
+    // Session settings, such as those pgc writes, are not missed.
+    left_out.retain(|(_, _, _, message)| !message.starts_with("session settings"));
+
+    // A database it knows of must have run them all.
+    if let Some(url) = &config.database_url {
+        let mut client = migrations::connect(url).map_err(|e| reporter.error(&e)).ok()?;
+        let applied = migrations::applied(&mut client).map_err(|e| reporter.error(&e)).ok()?;
+        if !applied.iter().any(|a| a.version == through.version) {
+            reporter.error(&format!(
+                "the database at {} has not run {} yet. Squash only migrations that every database has run: \
+                 run `pgc schema apply` first, or squash fewer with --through.",
+                migrations::redact(url),
+                through.id()
+            ));
+            return None;
+        }
+    }
+
+    // A baseline being squashed again: count what it stood for, and keep its
+    // list of what was left out.
+    let (before, mut earlier) = match squashed.first().filter(|m| m.baseline) {
+        Some(baseline) => {
+            let first = baseline.source.text.lines().next().unwrap_or_default();
+            let count = first
+                .strip_prefix(migrations::BASELINE)
+                .and_then(|rest| rest.split_whitespace().next().and_then(|n| n.parse::<usize>().ok()));
+            let list: Vec<&str> = baseline
+                .source
+                .text
+                .lines()
+                .skip_while(|line| !line.starts_with("-- Left out:"))
+                .filter(|line| line.starts_with("--   "))
+                .collect();
+            (count.unwrap_or(1).saturating_sub(1), list.join("\n"))
+        }
+        None => (0, String::new()),
+    };
+    if !earlier.is_empty() {
+        earlier.push('\n');
+    }
+    let total = before + squashed.len();
+    let changes = Catalog::new().diff(&catalog);
+    let header = format!(
+        "{} {} migration{}, through {}\n\
+         -- Made by `pgc schema squash`: the schema that the migrations up to this version\n\
+         -- made. Databases that ran them skip it; new databases run it instead of them.",
+        migrations::BASELINE,
+        total,
+        plural(total),
+        through.id()
+    );
+    let mut up_text = migration_text(config, &header, &changes);
+    if !left_out.is_empty() || !earlier.is_empty() {
+        let mut list = String::from(
+            "\n-- Left out: statements in the squashed migrations that are not part of the schema, such as\n\
+             -- data. Add any that a new database needs below.\n",
+        );
+        for (_, source, span, message) in &left_out {
+            let line = source.text[..span.start].matches('\n').count() + 1;
+            let text: String =
+                source.text[span.start..span.end].split_whitespace().collect::<Vec<_>>().join(" ");
+            let short: String = text.chars().take(60).collect();
+            let more = if text.chars().count() > 60 { "..." } else { "" };
+            list.push_str(&format!("--   {}:{line}: {short}{more} ({message})\n", source.name));
+        }
+        list.push_str(&earlier);
+        up_text.push_str(&list);
+    }
+    let down_text = migration_text(
+        config,
+        "-- Undoes the baseline, for `pgc schema down`: drops everything it makes.",
+        &undo(&Catalog::new(), &changes),
+    );
+
+    // The baseline must make exactly the same schema.
+    let mut check = Catalog::new();
+    for statement in pgc::parse(&up_text).unwrap_or_default() {
+        let _ = check.apply(&statement);
+    }
+    if !check.diff(&catalog).statements.is_empty() {
+        reporter.error("the baseline would not make the same schema as the migrations; nothing was changed");
+        return None;
+    }
+
+    let up = config.migrations.join(format!("{}_baseline.up.sql", through.version));
+    let down = config.migrations.join(format!("{}_baseline.down.sql", through.version));
+    let mut removed: Vec<&Path> = Vec::new();
+    for migration in squashed {
+        removed.push(&migration.path);
+        if let Some(down) = &migration.down {
+            removed.push(&down.path);
+        }
+    }
+    for (_, source, span, message) in &left_out {
+        reporter.warning(source, &format!("left out of the baseline: {message}"), *span);
+    }
+    if options.dry_run {
+        let mut output = format!("-- {}\n{up_text}", up.display());
+        output.push_str("\n-- Would remove:\n");
+        for path in &removed {
+            output.push_str(&format!("--   {}\n", path.display()));
+        }
+        reporter.info(&format!(
+            "{} migration{} would become one baseline; nothing was changed (--dry-run)",
+            squashed.len(),
+            plural(squashed.len())
+        ));
+        return Some(output);
+    }
+    for (path, text) in [(&up, &up_text), (&down, &down_text)] {
+        std::fs::write(path, text).map_err(|e| reporter.error(&format!("{}: {e}", path.display()))).ok()?;
+    }
+    for path in removed.iter().filter(|p| **p != up && **p != down) {
+        std::fs::remove_file(path).map_err(|e| reporter.error(&format!("{}: {e}", path.display()))).ok()?;
+    }
+    let checked = match &config.database_url {
+        Some(url) => format!("The database at {} has run them all. ", migrations::redact(url)),
+        None => String::new(),
+    };
+    let data = if left_out.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " {} statement{} left out, listed at its end: add back what a new database needs.",
+            left_out.len(),
+            plural(left_out.len())
+        )
+    };
+    reporter.info(&format!(
+        "squashed {} migration{} into {}.{data} {checked}Every other database must have run them too: \
+         one that ran only some of them cannot use the baseline. Version control keeps the old files.",
+        squashed.len(),
+        plural(squashed.len()),
+        up.display()
+    ));
+    Some(format!("{}\n", up.display()))
 }
 
 /// What `pgc schema down` should do.

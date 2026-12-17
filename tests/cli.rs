@@ -308,3 +308,59 @@ fn init_sets_up_the_db_directory() {
     assert!(text(&diff.stdout).starts_with("create table public.t"), "{}", text(&diff.stderr));
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn squash_makes_one_baseline() {
+    let dir = project(
+        "squash",
+        &[
+            (
+                "db/schema.sql",
+                "create table a (id bigint primary key);\ncreate table b (id bigint primary key);\ncreate table c (id bigint primary key);\n",
+            ),
+            ("db/migrations/1_a.up.sql", "create table a (id bigint primary key);\n"),
+            ("db/migrations/1_a.down.sql", "drop table a;\n"),
+            (
+                "db/migrations/2_b.up.sql",
+                "create table b (id bigint primary key);\ninsert into b values (1);\n",
+            ),
+            ("db/migrations/3_c.up.sql", "create table c (id bigint primary key);\n"),
+        ],
+    );
+    let dry = pgc_in(&dir, &["schema", "squash", "--through", "2", "--dry-run"]);
+    assert!(
+        text(&dry.stdout)
+            .contains("-- Would remove:\n--   db/migrations/1_a.up.sql\n--   db/migrations/1_a.down.sql\n")
+    );
+    assert!(dir.join("db/migrations/1_a.up.sql").exists(), "a dry run changes nothing");
+
+    let squashed = pgc_in(&dir, &["schema", "squash", "--through", "2_b"]);
+    assert!(squashed.status.success(), "{}", text(&squashed.stderr));
+    assert_eq!(text(&squashed.stdout), "db/migrations/2_baseline.up.sql\n");
+    assert!(
+        text(&squashed.stderr).contains("left out of the baseline: data changes"),
+        "{}",
+        text(&squashed.stderr)
+    );
+    let mut files: Vec<String> = std::fs::read_dir(dir.join("db/migrations"))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().to_string_lossy().into_owned())
+        .collect();
+    files.sort();
+    assert_eq!(files, ["2_baseline.down.sql", "2_baseline.up.sql", "3_c.up.sql"]);
+    let baseline = std::fs::read_to_string(dir.join("db/migrations/2_baseline.up.sql")).unwrap();
+    assert!(baseline.starts_with("-- pgc:baseline 2 migrations, through 2_b\n"), "{baseline}");
+    assert!(baseline.contains("create table public.a (\n    id bigint primary key\n);"), "{baseline}");
+    assert!(baseline.contains("--   db/migrations/2_b.up.sql:2: insert into b values (1)"), "{baseline}");
+    let check = pgc_in(&dir, &["schema", "check"]);
+    assert!(check.status.success(), "{}", text(&check.stderr));
+
+    // Again: the count and what was left out carry over.
+    assert!(pgc_in(&dir, &["schema", "squash"]).status.success());
+    let baseline = std::fs::read_to_string(dir.join("db/migrations/3_baseline.up.sql")).unwrap();
+    assert!(baseline.starts_with("-- pgc:baseline 3 migrations, through 3_c\n"), "{baseline}");
+    assert!(baseline.contains("2_b.up.sql:2: insert into b"), "{baseline}");
+    let nothing = pgc_in(&dir, &["schema", "squash"]);
+    assert!(text(&nothing.stderr).contains("nothing to squash"), "{}", text(&nothing.stderr));
+    std::fs::remove_dir_all(dir).unwrap();
+}

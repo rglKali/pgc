@@ -70,6 +70,7 @@ after the other, they must make exactly the schema the files describe.
 | `pgc schema apply` | Runs the migrations the database has not run (generating one first if needed) | yes |
 | `pgc schema status` | Shows what is left to do | optional |
 | `pgc schema down` | Undoes the newest migrations with their down files | yes |
+| `pgc schema squash` | Replaces the oldest migrations with one baseline | no (checks one if set) |
 
 Generated migrations are plain SQL in your configured style. Changes that lose data, and changes pgc
 cannot do safely by itself, come with warnings in the file and on the terminal. `apply` stops for a
@@ -85,6 +86,14 @@ pgc schema down --discard   # undo it, and delete its files
 $EDITOR db/schema.sql
 pgc schema apply            # generate it again, and run it
 ```
+
+### Squashing
+
+A schema that changes with nearly every commit gathers hundreds of migrations. `pgc schema squash`
+replaces them, or those up to `--through VERSION`, with one baseline migration: the schema they make, as
+one readable script. Databases that ran the old migrations go on as before; a new database runs the
+baseline instead. Squash only migrations that every database has run. Data the old migrations inserted,
+such as seed rows, is not schema: squash lists it, to add back what a new database needs.
 
 ## Queries
 

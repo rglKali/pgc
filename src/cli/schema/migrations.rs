@@ -17,6 +17,10 @@ use crate::input::{self, Source};
 
 pub const NO_TRANSACTION: &str = "-- pgc:no-transaction";
 
+/// The first line of a baseline: a migration that `pgc schema squash` made
+/// to stand for every migration up to its version.
+pub const BASELINE: &str = "-- pgc:baseline";
+
 pub struct Migration {
     pub version: String,
     pub name: String,
@@ -24,6 +28,9 @@ pub struct Migration {
     pub path: PathBuf,
     pub source: Source,
     pub down: Option<Down>,
+    /// Stands for every migration up to its version, which databases may
+    /// have run instead of it.
+    pub baseline: bool,
 }
 
 pub struct Down {
@@ -117,6 +124,7 @@ pub fn list(dir: &Path) -> Result<Vec<Migration>, String> {
             version: version.to_string(),
             name: name.to_string(),
             path,
+            baseline: source.text.starts_with(BASELINE),
             source,
             down: None,
         });
@@ -128,8 +136,19 @@ pub fn list(dir: &Path) -> Result<Vec<Migration>, String> {
         let source = input::read(&path).map_err(|e| e.to_string())?;
         migration.down = Some(Down { path, source });
     }
-    migrations.sort_by(|a, b| (a.version.len(), &a.version).cmp(&(b.version.len(), &b.version)));
+    migrations.sort_by(|a, b| version_order(&a.version, &b.version));
+    if let Some(late) = migrations.iter().skip(1).find(|m| m.baseline) {
+        return Err(format!(
+            "{}: a baseline must be the first migration, as `pgc schema squash` makes it",
+            late.path.display()
+        ));
+    }
     Ok(migrations)
+}
+
+/// Versions in order: as numbers, so a shorter one comes first.
+pub fn version_order(a: &str, b: &str) -> std::cmp::Ordering {
+    (a.len(), a).cmp(&(b.len(), b))
 }
 
 /// The current UTC time as `YYYYMMDDhhmmss`.
@@ -251,7 +270,13 @@ pub fn revert(
     migration: &Migration,
     down: &Down,
 ) -> Result<(), (String, Option<usize>)> {
-    execute(client, &down.source.text, "DELETE FROM pgc.migrations WHERE version = $1", &[&migration.version])
+    // A baseline's down forgets the migrations it stands for, too.
+    let forget = if migration.baseline {
+        "DELETE FROM pgc.migrations WHERE (length(version), version) <= (length($1), $1)"
+    } else {
+        "DELETE FROM pgc.migrations WHERE version = $1"
+    };
+    execute(client, &down.source.text, forget, &[&migration.version])
 }
 
 fn execute(

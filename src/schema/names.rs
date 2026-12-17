@@ -27,7 +27,7 @@ fn floor_char_boundary(text: &str, index: usize) -> usize {
 
 /// `name1_name2_label`, shortening the names so that the result fits, as
 /// PostgreSQL's `makeObjectName` does.
-fn make_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
+pub(super) fn make_object_name(name1: &str, name2: Option<&str>, label: &str) -> String {
     let mut overhead = label.len() + 1;
     let mut name2_len = 0;
     if let Some(name2) = name2 {

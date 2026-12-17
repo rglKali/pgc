@@ -90,17 +90,9 @@ Add a pair when changing the diff. Run it before committing diff or model change
 ## Roadmap
 
 Migrations stay explicit: the schema file is compared with what the migration files make, and the files
-are what runs everywhere. The first three items cover what comparing with a live database would do
-better, without giving that up.
+are what runs everywhere. `pgc schema squash` keeps their number down. The first two items cover what
+comparing with a live database would do better, without giving that up.
 
-- **`pgc schema squash`**: a schema that changes with nearly every commit gathers hundreds of
-  migrations. squash replaces the old ones with one baseline migration rendered from the model. It
-  needs:
-  - a choice of which migrations to squash (`--through VERSION`), never ones some database may not
-    have run yet;
-  - a baseline that names the migrations it replaces, so that `apply` treats a database that ran all
-    of them as having run the baseline, and runs the baseline on a new database;
-  - down files across the squashed range dropped, as the baseline's down undoes everything.
 - **`pgc schema drift`**: reads a live database with `pg_dump --schema-only`, parses it with pgc's own
   parser, and reports where the database differs from what its applied migrations make, such as an
   `alter table` someone ran by hand. Read-only.

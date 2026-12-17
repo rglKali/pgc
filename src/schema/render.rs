@@ -14,6 +14,7 @@ use crate::ast::{
     SequenceOption, SetVariable, Statement, StatementKind, TableConstraint, TableElement, TableOptions,
     TriggerSelector, TypeDefinition,
 };
+use crate::ast::{ConstraintKey, IndexOptions};
 
 impl Catalog {
     /// DDL that creates the schema, in a working order.
@@ -340,6 +341,39 @@ impl Renderer {
         let inline_parent =
             parent.filter(|(parent, _)| parent.order.0 < table.order.0 && same_as_inline(parent, table));
 
+        // A single-column key with the name PostgreSQL would give it is
+        // written on its column, as people write it.
+        let plain = inline_parent.is_none() && table.of_type.is_none();
+        let inline_key = |constraint: &Constraint| -> Option<(String, ColumnConstraintKind)> {
+            if !plain || constraint.attributes != ConstraintAttributes::default() {
+                return None;
+            }
+            let (key, kind, label) = match &constraint.kind {
+                TableConstraintKind::PrimaryKey { key, index } if *index == IndexOptions::default() => {
+                    (key, ColumnConstraintKind::PrimaryKey { index: index.clone() }, "pkey")
+                }
+                TableConstraintKind::Unique { nulls_not_distinct, key, index }
+                    if *index == IndexOptions::default() =>
+                {
+                    let kind = ColumnConstraintKind::Unique {
+                        nulls_not_distinct: *nulls_not_distinct,
+                        index: index.clone(),
+                    };
+                    (key, kind, "key")
+                }
+                _ => return None,
+            };
+            let ConstraintKey::Columns { columns, without_overlaps: false } = key else { return None };
+            let [column] = &columns[..] else { return None };
+            let column_name = &column.name;
+            let name2 = (label == "key").then_some(column_name.as_str());
+            let default = super::names::make_object_name(&table.name.name, name2, label);
+            let declared = table.column(column_name).is_some_and(|c| !c.inherited);
+            (constraint.name == default && declared).then(|| (column_name.clone(), kind))
+        };
+        let inline: Vec<(String, ColumnConstraintKind)> =
+            table.constraints.iter().filter_map(inline_key).collect();
+
         let mut elements = Vec::new();
         for column in &table.columns {
             if column.not_null_not_valid {
@@ -373,11 +407,33 @@ impl Renderer {
             let from_type = table.of_type.as_ref().map(|_| super::apply::blank_column(column));
             let inherited =
                 inline_parent.and_then(|(parent, _)| parent.column(&column.name)).or(from_type.as_ref());
-            if let Some(element) = column_def(table, column, inherited) {
+            if let Some(mut element) = column_def(table, column, inherited) {
+                for (_, kind) in inline.iter().filter(|(name, _)| *name == column.name) {
+                    if matches!(kind, ColumnConstraintKind::PrimaryKey { .. })
+                        && column.not_null_name.is_none()
+                    {
+                        // Implied by the key, with the same name.
+                        element
+                            .constraints
+                            .retain(|c| !(c.kind == ColumnConstraintKind::NotNull && c.name.is_none()));
+                    }
+                    element.constraints.push(column_constraint(kind.clone()));
+                }
                 elements.push(TableElement::Column(element));
             }
         }
         for constraint in &table.constraints {
+            if inline_key(constraint).is_some() {
+                self.on_table_comment(
+                    ObjectKind::Constraint,
+                    &constraint.name,
+                    &table.name,
+                    &constraint.comment,
+                );
+                let index = QualifiedName::new(table.name.schema.clone(), constraint.name.clone());
+                self.comment(ObjectKind::Index, object_name(&index), &constraint.index_comment);
+                continue;
+            }
             let element = TableConstraint {
                 name: Some(ident(&constraint.name)),
                 kind: constraint.kind.clone(),

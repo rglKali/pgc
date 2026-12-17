@@ -80,6 +80,7 @@ Examples:
   pgc schema apply --dry-run       what apply would do, without doing it
   pgc schema apply                 generate if needed, then run new migrations
   pgc schema down --discard        undo the newest migration and delete its files
+  pgc schema squash                replace the migrations with one baseline
   pgc schema check                 for CI: fail if a migration is missing";
 
 const QUERY_LONG_ABOUT: &str = "\
@@ -352,6 +353,31 @@ Each down file is checked too: run after its up file, it must give back the
 schema from before it.")]
     Check,
 
+    /// Replace the oldest migrations with one baseline migration
+    #[command(long_about = "\
+Replace the migrations up to --through (by default, all of them) with one
+baseline migration: the schema they make, as one script, in
+db/migrations/<version>_baseline.up.sql, with the version of the last one it
+replaces. Their files are removed; version control keeps them.
+
+A database that ran the old migrations has run the baseline: pgc knows it by
+the version of the last one. A new database runs the baseline instead. A
+database that ran only some of them cannot use the baseline, so squash only
+migrations that every database, such as production, has run. If a database is
+set (--db, PGC_DATABASE_URL), squash refuses unless it has run them all.
+
+Statements that are not part of the schema, such as inserts of seed data, are
+not in the baseline. They are listed, as warnings and at the end of the
+baseline, to add back the ones a new database needs.")]
+    Squash {
+        /// The last migration to squash: its version, or its file name. By default, the newest.
+        #[arg(long, value_name = "VERSION")]
+        through: Option<String>,
+        /// Print the baseline and the files it replaces, without changing anything.
+        #[arg(long)]
+        dry_run: bool,
+    },
+
     /// Undo the newest migrations the database has run, with their down files
     #[command(long_about = "\
 Undo the newest migration the database has run, or the newest --steps of them,
@@ -519,6 +545,10 @@ fn main() -> ExitCode {
                     }
                     SchemaCommand::Status => schema::status(&config, verbose, &mut reporter),
                     SchemaCommand::Check => schema::check(&config, verbose, &mut reporter),
+                    SchemaCommand::Squash { through, dry_run } => {
+                        let options = schema::SquashOptions { through: through.as_deref(), dry_run };
+                        schema::squash(&config, &options, &mut reporter)
+                    }
                     SchemaCommand::Down { steps, dry_run, discard, force } => {
                         let options = schema::DownOptions { steps, dry_run, discard, force };
                         schema::down(&config, &options, &mut reporter)
