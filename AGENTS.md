@@ -17,7 +17,8 @@ from the user's side. This file is for whoever changes it.
 - **Plain SQL in, plain SQL out.** Migrations are SQL files a person can read and edit. Queries are
   explicit SQL in `.sql` files: no query builder, and no generated per-table CRUD.
 - **One `db/` directory**, as dbmate has it: `db/schema.sql` (or a directory, with `[schema] path`),
-  `db/migrations/`, `db/queries/`, and the generated `db/queries.go` or `db/queries.py`.
+  `db/migrations/`, `db/queries/`, and the generated code next to them: `db/pgc.go` (or `pgc.py`)
+  and a file per query file.
 - **Lower case SQL.** pgc writes keywords in lower case by default: in `fmt`, generated migrations, lint
   fixes, help and docs.
 - **Never guess silently.** What pgc does not model is reported as ignored. What it cannot do safely is
@@ -103,6 +104,11 @@ comparison without a record (dump against the replayed migrations) is from exact
   privileges on schemas, tables, columns, sequences, functions and types, `PUBLIC` and `with grant
   option`, and diff them. Then drift compares privileges too (drop `--no-privileges` from the
   pg_dump call). `alter default privileges` and owners stay out.
+- **Roles** stay out of scope: they belong to the server, carry passwords, differ per environment,
+  and infrastructure tooling owns them. pgc uses them by name, and `apply` checks that the roles
+  its grants name exist, with an error that says to create them.
+- **Databases** are not modelled either, but `pgc schema dev` creates its database if it is
+  missing (dev databases are disposable). `apply` never creates one.
 
 ### From an outside DX review (pgc 0.1.0)
 

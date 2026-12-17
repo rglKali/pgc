@@ -199,13 +199,13 @@ migrations = "db/migrations"
 dir = "db/queries"
 
 [query.go]
-# Where `pgc query go` writes queries.go.
+# The directory of the Go package `pgc query go` writes: pgc.go, and a file per query file.
 out = "db"
 # The Go package name; by default, the name of the out directory.
 # package = "db"
 
 [query.py]
-# Where `pgc query py` writes queries.py.
+# Where `pgc query py` writes pgc.py, and a module per query file.
 out = "db"
 
 [format]

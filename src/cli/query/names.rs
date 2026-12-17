@@ -123,6 +123,70 @@ const PYTHON_KEYWORDS: &[&str] = &[
     "lambda", "nonlocal", "not", "or", "pass", "raise", "return", "try", "while", "with", "yield",
 ];
 
+pub fn is_python_keyword(name: &str) -> bool {
+    PYTHON_KEYWORDS.contains(&name)
+}
+
+/// The operating systems and architectures that Go reads from a file name's
+/// last `_` part: `users_linux.go` builds only on Linux.
+const GO_BUILD_SUFFIXES: &[&str] = &[
+    "test",
+    "aix",
+    "android",
+    "darwin",
+    "dragonfly",
+    "freebsd",
+    "hurd",
+    "illumos",
+    "ios",
+    "js",
+    "linux",
+    "nacl",
+    "netbsd",
+    "openbsd",
+    "plan9",
+    "solaris",
+    "wasip1",
+    "windows",
+    "zos",
+    "386",
+    "amd64",
+    "amd64p32",
+    "arm",
+    "armbe",
+    "arm64",
+    "arm64be",
+    "loong64",
+    "mips",
+    "mipsle",
+    "mips64",
+    "mips64le",
+    "mips64p32",
+    "mips64p32le",
+    "ppc",
+    "ppc64",
+    "ppc64le",
+    "riscv",
+    "riscv64",
+    "s390",
+    "s390x",
+    "sparc",
+    "sparc64",
+    "wasm",
+];
+
+/// Why Go would not build a file of this name everywhere, if it would not.
+pub fn go_file_problem(stem: &str) -> Option<String> {
+    let (_, last) = stem.rsplit_once('_')?;
+    GO_BUILD_SUFFIXES.contains(&last).then(|| {
+        if last == "test" {
+            "Go reads a file ending in _test.go as tests".to_string()
+        } else {
+            format!("Go builds a file ending in _{last}.go only for {last}")
+        }
+    })
+}
+
 /// `user_id`, for Python names.
 pub fn snake(name: &str) -> String {
     let mut out = words(name).join("_");

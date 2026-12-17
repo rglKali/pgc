@@ -136,18 +136,21 @@ fn query_go_and_py_write_code() {
     let dir = project("gen", &[("db/schema.sql", SCHEMA), ("db/queries/people.sql", QUERIES)]);
     let output = pgc_in(&dir, &["query", "go", "--out", "internal/store"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
-    let go = std::fs::read_to_string(dir.join("internal/store/queries.go")).unwrap();
+    let go = std::fs::read_to_string(dir.join("internal/store/people.go")).unwrap();
+    let shared = std::fs::read_to_string(dir.join("internal/store/pgc.go")).unwrap();
+    assert!(shared.contains("package store\n"), "{shared}");
+    assert!(shared.contains("\tMoodHappy Mood = \"happy\"\n"), "{shared}");
+    assert!(shared.contains("func New(db DBTX) *Queries {"), "{shared}");
     assert!(go.contains("package store\n"), "{go}");
     assert!(go.contains("const getPerson = `SELECT id, name, mood FROM people WHERE id = $1`"), "{go}");
     assert!(go.contains("\tMood *Mood\n"), "{go}");
-    assert!(go.contains("\tMoodHappy Mood = \"happy\"\n"), "{go}");
     assert!(
         go.contains(
-            "type Querier interface {\n\tGetPerson(ctx context.Context, id int64) (GetPersonRow, error)\n"
+            "type People interface {\n\tGetPerson(ctx context.Context, id int64) (GetPersonRow, error)\n"
         ),
         "{go}"
     );
-    assert!(go.contains("var _ Querier = (*Queries)(nil)"), "{go}");
+    assert!(go.contains("var _ People = (*Queries)(nil)"), "{go}");
     assert!(
         go.contains("func (q *Queries) Rename(ctx context.Context, name string, id int64) (int64, error) {"),
         "{go}"
@@ -155,8 +158,10 @@ fn query_go_and_py_write_code() {
 
     let output = pgc_in(&dir, &["query", "py"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
-    let py = std::fs::read_to_string(dir.join("db/queries.py")).unwrap();
-    assert!(py.contains("class Mood(enum.StrEnum):"), "{py}");
+    let py = std::fs::read_to_string(dir.join("db/people.py")).unwrap();
+    let shared = std::fs::read_to_string(dir.join("db/pgc.py")).unwrap();
+    assert!(shared.contains("class Mood(enum.StrEnum):"), "{shared}");
+    assert!(py.contains("from .pgc import Connection, Mood\n"), "{py}");
     assert!(py.contains("    mood: Mood | None\n"), "{py}");
     assert!(py.contains("async def rename(conn: Connection, *, name: str, id: int) -> int:"), "{py}");
     assert!(py.contains("mood=None if r[2] is None else Mood(r[2])"), "{py}");
@@ -176,7 +181,7 @@ fn one_row_queries_return_plain_values() {
     std::fs::write(dir.join("db/queries/q.sql"), queries.replace("id + 1", "id + 1 as next")).unwrap();
     let output = pgc_in(&dir, &["query", "py"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
-    let py = std::fs::read_to_string(dir.join("db/queries.py")).unwrap();
+    let py = std::fs::read_to_string(dir.join("db/q.py")).unwrap();
     assert!(py.contains("async def count_people(conn: Connection) -> int:"), "{py}");
     // None would mean either no row or a NULL mood, so the mood comes in a row.
     assert!(py.contains("-> PersonMoodRow | None:"), "{py}");
@@ -195,7 +200,7 @@ fn query_errors_point_at_the_query_file() {
         stderr.starts_with("error: column nope does not exist\n --> db/queries/bad.sql:2:51\n"),
         "{stderr}"
     );
-    assert!(!dir.join("db/queries.go").exists(), "nothing is written on errors");
+    assert!(!dir.join("db/pgc.go").exists(), "nothing is written on errors");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
@@ -461,5 +466,45 @@ fn migrations_with_warnings_wait_for_a_review() {
     let reviewed: String = text_of_up.lines().skip(1).map(|l| format!("{l}\n")).collect();
     std::fs::write(&up, reviewed).unwrap();
     assert!(pgc_in(&dir, &["schema", "check"]).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_generated_file_per_query_file() {
+    let queries = "-- name: CountPeople :one\nselect count(*) from people;\n";
+    let dir = project(
+        "files",
+        &[
+            ("db/schema.sql", SCHEMA),
+            ("db/queries/people.sql", QUERIES),
+            ("db/queries/admin/stats.sql", queries),
+        ],
+    );
+    assert!(pgc_in(&dir, &["query", "go"]).status.success());
+    assert!(pgc_in(&dir, &["query", "py"]).status.success());
+    for file in ["pgc.go", "people.go", "admin_stats.go", "pgc.py", "people.py", "admin/stats.py"] {
+        assert!(dir.join("db").join(file).exists(), "{file}");
+    }
+    let stats = std::fs::read_to_string(dir.join("db/admin/stats.py")).unwrap();
+    assert!(stats.contains("from ..pgc import Connection\n"), "{stats}");
+
+    // Files of query files that are gone are removed; files pgc did not write stay.
+    std::fs::remove_file(dir.join("db/queries/admin/stats.sql")).unwrap();
+    std::fs::write(dir.join("db/store.go"), "package db\n").unwrap();
+    assert!(pgc_in(&dir, &["query", "go"]).status.success());
+    assert!(!dir.join("db/admin_stats.go").exists());
+    assert!(dir.join("db/store.go").exists());
+
+    // A file that pgc did not write is never overwritten.
+    std::fs::write(dir.join("db/queries/store.sql"), queries.replace("CountPeople", "Count")).unwrap();
+    let output = pgc_in(&dir, &["query", "go"]);
+    assert!(!output.status.success());
+    assert!(text(&output.stderr).contains("db/store.go is not a file pgc wrote"), "{}", text(&output.stderr));
+    assert_eq!(std::fs::read_to_string(dir.join("db/store.go")).unwrap(), "package db\n");
+
+    // Names that Go would read as a test or a platform file.
+    std::fs::rename(dir.join("db/queries/store.sql"), dir.join("db/queries/store_test.sql")).unwrap();
+    let output = pgc_in(&dir, &["query", "go"]);
+    assert!(text(&output.stderr).contains("as tests"), "{}", text(&output.stderr));
     std::fs::remove_dir_all(dir).unwrap();
 }
