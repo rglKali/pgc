@@ -152,8 +152,6 @@ Not taken:
   - warnings for changes that rewrite or lock a large table.
 
   Hand-edited migrations could get the same checks from `pgc lint`.
-- **Formatter polish**: a short parenthesised list at the end of a long line breaks onto its own lines,
-  as in `for values in (\n    '[0,1)'\n)`. Keeping short lists together would read better.
 
 ## Known gaps
 

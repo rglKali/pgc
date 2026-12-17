@@ -129,3 +129,44 @@ fn statements_and_comments_never_change() {
         check(sql);
     }
 }
+
+#[test]
+fn ddl_breaks_by_clause_before_lists() {
+    let cases = [
+        (
+            "create table events_range_partition_number_one_long partition of events_range for values in ('[0,1)');",
+            "create table events_range_partition_number_one_long\n    partition of events_range\n    for values in ('[0,1)');\n",
+        ),
+        (
+            "create index orders_customer_created_idx on public.orders_with_a_long_name using btree (customer_id, created_at);",
+            "create index orders_customer_created_idx\n    on public.orders_with_a_long_name using btree (customer_id, created_at);\n",
+        ),
+        (
+            "create unique index orders_email_idx on orders (lower(email)) where deleted_at is null and email <> '';",
+            "create unique index orders_email_idx\n    on orders (lower(email))\n    where deleted_at is null and email <> '';\n",
+        ),
+        (
+            "create policy owners_read_their_own_rows on public.orders for select to app using (owner_id = current_user_id());",
+            "create policy owners_read_their_own_rows\n    on public.orders\n    for select\n    to app\n    using (owner_id = current_user_id());\n",
+        ),
+        (
+            "grant select, insert, update, delete on table public.orders_with_a_long_name, public.customers to app;",
+            "grant select, insert, update, delete\n    on table public.orders_with_a_long_name, public.customers\n    to app;\n",
+        ),
+        (
+            "comment on table public.orders_with_a_long_name is 'Orders that customers placed, one row per order';",
+            "comment on table public.orders_with_a_long_name\n    is 'Orders that customers placed, one row per order';\n",
+        ),
+        // Short ones stay on one line.
+        ("create index on t (a);", "create index on t (a);\n"),
+        ("grant select on t to app;", "grant select on t to app;\n"),
+    ];
+    for (sql, expected) in cases {
+        assert_eq!(lower(sql), expected);
+        check(sql);
+    }
+    // With a comment inside a clause.
+    check(
+        "create trigger orders_set_updated_at -- keeps it current\n before update on public.orders for each row execute function set_updated_at();",
+    );
+}

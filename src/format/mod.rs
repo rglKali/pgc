@@ -492,8 +492,75 @@ impl<'a> Formatter<'a> {
                 out.push(Doc::Nest(body));
                 out
             }
+            StatementKind::CreateTable(_) if !(a..b).any(|k| self.forced.contains(&k)) => {
+                // A partition, or a table without columns of its own.
+                self.clauses_of(
+                    a,
+                    b,
+                    &[&["partition", "of"], &["for", "values"], &["default"], &["partition", "by"]],
+                )
+            }
+            StatementKind::CreateIndex(_) => {
+                self.clauses_of(a, b, &[&["on"], &["include"], &["with"], &["where"]])
+            }
+            StatementKind::CreatePolicy(_) => {
+                self.clauses_of(a, b, &[&["on"], &["as"], &["for"], &["to"], &["using"], &["with", "check"]])
+            }
+            StatementKind::CreateTrigger(_) => self.clauses_of(
+                a,
+                b,
+                &[
+                    &["before"],
+                    &["after"],
+                    &["instead", "of"],
+                    &["on"],
+                    &["from"],
+                    &["referencing"],
+                    &["for"],
+                    &["when"],
+                    &["execute"],
+                ],
+            ),
+            StatementKind::Grant(_) | StatementKind::Revoke(_) => {
+                self.clauses_of(a, b, &[&["on"], &["to"], &["from"], &["with"], &["granted", "by"]])
+            }
+            StatementKind::Comment(_) => self.clauses_of(a, b, &[&["is"]]),
             _ => self.plain(a, b),
         }
+    }
+
+    /// A statement that, when it does not fit on a line, puts each clause
+    /// starting with one of `starts` on a line of its own, indented, before
+    /// it breaks any list. Each clause starts at most once.
+    fn clauses_of(&self, a: usize, b: usize, starts: &[&[&str]]) -> Vec<Doc> {
+        let mut used = vec![false; starts.len()];
+        let mut breaks = Vec::new();
+        for k in self.top_level(a, b).filter(|&k| k > a) {
+            let found = starts
+                .iter()
+                .position(|words| words.iter().enumerate().all(|(n, word)| self.is(k + n, word)));
+            if let Some(found) = found
+                && !used[found]
+            {
+                used[found] = true;
+                breaks.push(k);
+            }
+        }
+        if breaks.is_empty() {
+            return self.plain(a, b);
+        }
+        let mut out = Vec::new();
+        self.run(a, breaks[0], &mut out, true);
+        let mut body = Vec::new();
+        for (n, &start) in breaks.iter().enumerate() {
+            let end = breaks.get(n + 1).copied().unwrap_or(b);
+            body.push(Doc::Line);
+            let mut part = Vec::new();
+            self.run(start, end, &mut part, true);
+            body.push(group(part));
+        }
+        out.push(Doc::Nest(body));
+        out
     }
 
     /// Breaks only inside parentheses.
