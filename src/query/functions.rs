@@ -69,7 +69,6 @@ pub(crate) fn call(name: &str, args: &[Typed], star: bool) -> Option<Typed> {
         "starts_with" => strict(Type::builtin("bool")),
         "regexp_match" | "string_to_array" | "regexp_split_to_array" => strict(Type::Array(Box::new(text))),
         "decode" | "sha224" | "sha256" | "sha384" | "sha512" => strict(Type::builtin("bytea")),
-        "gen_random_bytes" => not_null(Type::builtin("bytea")),
 
         // Numbers
         "abs" | "ceil" | "ceiling" | "floor" | "sign" | "trunc" | "round" => {
@@ -149,8 +148,7 @@ pub(crate) fn call(name: &str, args: &[Typed], star: bool) -> Option<Typed> {
         "array_fill" => strict(Type::Array(Box::new(arg(0)))),
 
         // Identifiers and sequences
-        "gen_random_uuid" | "uuidv4" | "uuidv7" | "uuid_generate_v4" | "uuid_generate_v1"
-        | "uuid_generate_v1mc" => not_null(Type::builtin("uuid")),
+        "gen_random_uuid" | "uuidv4" | "uuidv7" => not_null(Type::builtin("uuid")),
         "nextval" | "currval" | "setval" | "lastval" => not_null(Type::builtin("int8")),
         "txid_current" => not_null(Type::builtin("int8")),
 
@@ -253,4 +251,93 @@ pub(crate) fn table(name: &str, args: &[Typed]) -> Option<Vec<(String, Typed)>> 
 fn rename(mut columns: Vec<(String, Typed)>, name: &str) -> Vec<(String, Typed)> {
     columns[0].0 = name.to_string();
     columns
+}
+
+/// The result of a call to a function of an extension pgc knows, which the
+/// caller checked that the schema creates.
+pub(crate) fn extension_call(name: &str, args: &[Typed]) -> Option<Typed> {
+    let any_null = args.iter().any(|a| a.nullable);
+    let strict = |ty: Type| Some(Typed { ty, nullable: any_null });
+    let not_null = |ty: Type| Some(Typed { ty, nullable: false });
+    let text = || Type::builtin("text");
+    let text_array = || Type::Array(Box::new(Type::builtin("text")));
+    match name {
+        // pgcrypto
+        "digest"
+        | "hmac"
+        | "encrypt"
+        | "decrypt"
+        | "encrypt_iv"
+        | "decrypt_iv"
+        | "pgp_sym_encrypt"
+        | "pgp_sym_encrypt_bytea"
+        | "pgp_sym_decrypt_bytea"
+        | "pgp_pub_encrypt"
+        | "pgp_pub_encrypt_bytea"
+        | "pgp_pub_decrypt_bytea"
+        | "dearmor"
+        | "gen_random_bytes" => strict(Type::builtin("bytea")),
+        "crypt" | "gen_salt" | "pgp_sym_decrypt" | "pgp_pub_decrypt" | "armor" => strict(text()),
+        // uuid-ossp
+        "uuid_generate_v1" | "uuid_generate_v1mc" | "uuid_generate_v4" | "uuid_nil" | "uuid_ns_dns"
+        | "uuid_ns_url" | "uuid_ns_oid" | "uuid_ns_x500" => not_null(Type::builtin("uuid")),
+        "uuid_generate_v3" | "uuid_generate_v5" => strict(Type::builtin("uuid")),
+        // ltree
+        "subltree" | "subpath" | "text2ltree" | "lca" => strict(Type::Extension("ltree".into())),
+        "nlevel" | "index" => strict(Type::builtin("int4")),
+        "ltree2text" => strict(text()),
+        // hstore
+        "hstore" | "slice" | "delete" => strict(Type::Extension("hstore".into())),
+        "akeys" | "avals" | "hstore_to_array" | "hstore_to_matrix" => strict(text_array()),
+        "hstore_to_json" => strict(Type::builtin("json")),
+        "hstore_to_jsonb" => strict(Type::builtin("jsonb")),
+        "exist" | "defined" => strict(Type::builtin("bool")),
+        // pg_trgm
+        "similarity" | "word_similarity" | "strict_word_similarity" | "show_limit" | "set_limit" => {
+            strict(Type::builtin("float4"))
+        }
+        "show_trgm" => strict(text_array()),
+        _ => None,
+    }
+}
+
+/// The types of the arguments of an extension's function, for parameters
+/// passed to it: `crypt(@password, ...)` makes `@password` text.
+pub(crate) fn extension_params(name: &str) -> Vec<Type> {
+    let b = Type::builtin;
+    let ext = |name: &str| Type::Extension(name.into());
+    let text_array = || Type::Array(Box::new(b("text")));
+    match name {
+        "crypt" | "hmac" | "digest" => vec![b("text"), b("text"), b("text")],
+        "gen_salt" => vec![b("text"), b("int4")],
+        "gen_random_bytes" => vec![b("int4")],
+        "pgp_sym_encrypt" => vec![b("text"), b("text"), b("text")],
+        "pgp_sym_decrypt" => vec![b("bytea"), b("text"), b("text")],
+        "pgp_pub_encrypt" => vec![b("text"), b("bytea"), b("text")],
+        "pgp_pub_decrypt" => vec![b("bytea"), b("bytea"), b("text"), b("text")],
+        "pgp_sym_encrypt_bytea" | "pgp_sym_decrypt_bytea" => vec![b("bytea"), b("text"), b("text")],
+        "pgp_pub_encrypt_bytea" | "pgp_pub_decrypt_bytea" => {
+            vec![b("bytea"), b("bytea"), b("text"), b("text")]
+        }
+        "encrypt" | "decrypt" => vec![b("bytea"), b("bytea"), b("text")],
+        "encrypt_iv" | "decrypt_iv" => vec![b("bytea"), b("bytea"), b("bytea"), b("text")],
+        "armor" => vec![b("bytea")],
+        "dearmor" => vec![b("text")],
+        "uuid_generate_v3" | "uuid_generate_v5" => vec![b("uuid"), b("text")],
+        "subltree" | "subpath" => vec![ext("ltree"), b("int4"), b("int4")],
+        "nlevel" | "ltree2text" => vec![ext("ltree")],
+        "index" => vec![ext("ltree"), ext("ltree"), b("int4")],
+        "text2ltree" => vec![b("text")],
+        "lca" => vec![ext("ltree"); 8],
+        "hstore" => vec![b("text"), b("text")],
+        "slice" => vec![ext("hstore"), text_array()],
+        "delete" | "exist" | "defined" => vec![ext("hstore"), b("text")],
+        "akeys" | "avals" | "hstore_to_array" | "hstore_to_matrix" | "hstore_to_json" | "hstore_to_jsonb" => {
+            vec![ext("hstore")]
+        }
+        "similarity" | "word_similarity" | "strict_word_similarity" => vec![b("text"), b("text")],
+        "show_trgm" => vec![b("text")],
+        "set_limit" => vec![b("float4")],
+        _ => vec![],
+    }
 }

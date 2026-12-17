@@ -43,7 +43,9 @@ fn py_type(ty: &Type, nullable: bool) -> Result<PyType, String> {
             let element = py_type(element, false)?;
             PyType { name: format!("list[{}]", element.name), imports: element.imports }
         }
-        Type::Other(_) | Type::Unknown => plain("str"),
+        // asyncpg needs the codec set: see the help.
+        Type::Extension(name) if name == "hstore" => plain("dict[str, str | None]"),
+        Type::Extension(_) | Type::Other(_) | Type::Unknown => plain("str"),
         Type::Composite(name) => {
             return Err(format!(
                 "pgc cannot return the composite type {name} yet; select its fields instead"

@@ -19,8 +19,11 @@ pub enum Type {
     /// A composite type of the schema, or the row type of a table.
     Composite(QualifiedName),
     Array(Box<Type>),
-    /// A type pgc only knows the name of, such as one from an extension:
-    /// `citext` or `public.ltree`.
+    /// A type of an extension pgc knows, which the schema creates: `citext`,
+    /// `ltree`, `hstore` and so on, by name.
+    Extension(String),
+    /// A type pgc only knows the name of, such as one from an extension it
+    /// does not know.
     Other(String),
     /// Not known yet: a `NULL` or a quoted literal, whose type comes from
     /// where it is used.
@@ -66,7 +69,12 @@ impl Type {
 
     pub(crate) fn is_text(&self) -> bool {
         matches!(self.builtin_name(), Some("text" | "varchar" | "bpchar" | "name" | "char"))
-            || matches!(self, Type::Other(name) if name.rsplit('.').next() == Some("citext"))
+            || self.is_extension("citext")
+    }
+
+    /// Whether it is the extension type of this name.
+    pub(crate) fn is_extension(&self, name: &str) -> bool {
+        matches!(self, Type::Extension(found) if found == name)
     }
 
     pub(crate) fn is(&self, name: &str) -> bool {
@@ -80,7 +88,7 @@ impl fmt::Display for Type {
             Type::Builtin(name) => f.write_str(name),
             Type::Enum { name, .. } | Type::Composite(name) => write!(f, "{name}"),
             Type::Array(element) => write!(f, "{element}[]"),
-            Type::Other(name) => f.write_str(name),
+            Type::Extension(name) | Type::Other(name) => f.write_str(name),
             Type::Unknown => f.write_str("unknown"),
         }
     }
@@ -102,6 +110,9 @@ fn resolve_name(catalog: &Catalog, parts: &[&str]) -> Type {
             if crate::schema::is_builtin_type(name) {
                 return Type::builtin(name);
             }
+            if catalog.extension_type_schema(name).is_some() {
+                return Type::Extension(name.to_string());
+            }
             return Type::Other(name.to_string());
         }
         [schema, name] => (*schema, *name),
@@ -110,7 +121,13 @@ fn resolve_name(catalog: &Catalog, parts: &[&str]) -> Type {
     if schema == "pg_catalog" {
         return Type::builtin(canonical(name));
     }
-    user_type(catalog, schema, name).unwrap_or_else(|| Type::Other(format!("{schema}.{name}")))
+    if let Some(found) = user_type(catalog, schema, name) {
+        return found;
+    }
+    if catalog.extension_type_schema(name) == Some(schema) {
+        return Type::Extension(name.to_string());
+    }
+    Type::Other(format!("{schema}.{name}"))
 }
 
 /// Spellings the parser keeps that have one canonical name.

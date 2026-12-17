@@ -213,3 +213,81 @@ fn queries_that_always_return_one_row() {
     assert!(!one("INSERT INTO users (email) SELECT email FROM users RETURNING id"));
     assert!(!one("UPDATE users SET name = 'x' WHERE id = $1 RETURNING id"));
 }
+
+const EXTENSIONS: &str = "
+create extension citext;
+create extension ltree;
+create extension hstore;
+create extension pg_trgm;
+create extension pgcrypto;
+create table people (
+    id bigint primary key,
+    email citext not null,
+    path ltree not null,
+    attrs hstore,
+    name text not null,
+    password_hash text not null
+);
+";
+
+fn with_extensions(sql: &str) -> Result<Analysis, String> {
+    let mut catalog = Catalog::new();
+    catalog.apply_all(&pgc::parse(EXTENSIONS).unwrap()).unwrap();
+    let statements = pgc::parse(sql).unwrap();
+    analyze(&catalog, &statements[0]).map_err(|e| e.message)
+}
+
+fn described(analysis: &Analysis) -> (Vec<String>, Vec<String>) {
+    let show = |ty: &Type, nullable: bool| format!("{ty}{}", if nullable { "?" } else { "" });
+    (
+        analysis.params.iter().map(|p| show(&p.ty, p.nullable)).collect(),
+        analysis.columns.iter().map(|c| format!("{} {}", c.name, show(&c.ty, c.nullable))).collect(),
+    )
+}
+
+#[test]
+fn extension_types_functions_and_operators() {
+    let cases = [
+        (
+            "select email, path from people where email = $1",
+            vec!["citext"],
+            vec!["email citext", "path ltree"],
+        ),
+        ("select nlevel(path) as depth from people where path <@ $1", vec!["ltree"], vec!["depth int4"]),
+        ("select id from people where path ~ $1", vec!["lquery"], vec!["id int8"]),
+        (
+            "select attrs -> $1 as v, attrs ? $1 as has from people",
+            vec!["text"],
+            vec!["v text?", "has bool?"],
+        ),
+        (
+            "select similarity(name, $1) as score, name <-> $1 as distance from people where name % $1",
+            vec!["text"],
+            vec!["score float4", "distance float4"],
+        ),
+        (
+            "select id from people where password_hash = crypt($1, password_hash)",
+            vec!["text"],
+            vec!["id int8"],
+        ),
+        ("select akeys(attrs) as keys from people", vec![], vec!["keys text[]?"]),
+    ];
+    for (sql, params, columns) in cases {
+        let analysis = with_extensions(sql).unwrap_or_else(|e| panic!("{e}: {sql}"));
+        let (p, c) = described(&analysis);
+        assert_eq!(
+            (p, c),
+            (params.iter().map(|s| s.to_string()).collect(), columns.iter().map(|s| s.to_string()).collect()),
+            "{sql}"
+        );
+    }
+}
+
+#[test]
+fn extension_functions_need_the_extension() {
+    let message = error("select uuid_generate_v4() as id");
+    assert!(message.contains("uuid_generate_v4() comes from the uuid-ossp extension"), "{message}");
+    assert!(message.contains("create extension \"uuid-ossp\";"), "{message}");
+    let message = error("select id from users where name % $1");
+    assert!(message.contains("pg_trgm"), "{message}");
+}

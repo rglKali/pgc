@@ -236,7 +236,7 @@ fn notes_say_what_was_left_out() {
             (NoteKind::Ignored, "ownership is not part of the schema model"),
             (
                 NoteKind::Warning,
-                "type unknown_type is not defined here, so it is kept as written; types from extensions are not known"
+                "type unknown_type is not defined here, so it is kept as written: pgc does not know it, nor an extension that adds it"
             ),
         ]
     );
@@ -256,4 +256,23 @@ fn renamed_tables_warn_about_views() {
         warnings,
         ["view public.v uses this table, and is kept as written: recreate it after this change"]
     );
+}
+
+#[test]
+fn extension_types_are_qualified_or_explained() {
+    let mut catalog = Catalog::new();
+    let sql = "create extension citext; create table t (a citext, b ltree);";
+    let mut notes = Vec::new();
+    for statement in pgc::parse(sql).unwrap() {
+        notes.extend(catalog.apply(&statement).unwrap());
+    }
+    let messages: Vec<&str> = notes.iter().map(|n| n.message.as_str()).collect();
+    assert_eq!(
+        messages,
+        [
+            "type ltree comes from the ltree extension, which the schema does not create: add `create extension ltree;` before it"
+        ]
+    );
+    let table = catalog.table("public", "t").unwrap();
+    assert_eq!(table.columns[0].data_type.to_string(), "public.citext");
 }

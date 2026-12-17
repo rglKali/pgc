@@ -240,9 +240,20 @@ impl Applier<'_> {
             data_type.name = object_name(&found);
         } else if BUILTIN_TYPES.binary_search(&name.as_str()).is_ok() {
             data_type.name = object_name(&QualifiedName::new("pg_catalog", name));
+        } else if let Some(schema) = self.catalog.extension_type_schema(&name) {
+            // As pg_dump writes it: qualified with the extension's schema.
+            data_type.name = object_name(&QualifiedName::new(schema, name));
+        } else if let Some(extension) = super::extensions::with_type(&name) {
+            self.warn(format!(
+                "type {name} comes from the {} extension, which the schema does not create: add `{}` \
+                 before it",
+                extension.name,
+                super::extensions::create_statement(extension.name)
+            ));
         } else {
             self.warn(format!(
-                "type {} is not defined here, so it is kept as written; types from extensions are not known",
+                "type {} is not defined here, so it is kept as written: pgc does not know it, nor an \
+                 extension that adds it",
                 data_type.name
             ));
         }
@@ -378,9 +389,21 @@ impl Applier<'_> {
             }
             return self.err_at(create.name.span, format!("extension {} already exists", create.name));
         }
+        let schema = create.schema.as_ref().map(|s| s.name.clone());
+        let installed_in = match &schema {
+            Some(schema) if !self.catalog.schemas.contains_key(schema) => {
+                return self.err_at(create.name.span, format!("schema {schema} does not exist"));
+            }
+            Some(schema) => schema.clone(),
+            None => match self.catalog.search_path.iter().find(|s| self.catalog.schemas.contains_key(*s)) {
+                Some(schema) => schema.clone(),
+                None => return self.err("no schema to create this in: the search_path is empty"),
+            },
+        };
         let extension = Extension {
             name: name.clone(),
-            schema: create.schema.as_ref().map(|s| s.name.clone()),
+            schema,
+            installed_in,
             version: create.version.clone(),
             comment: None,
             order: self.order(),
@@ -699,6 +722,22 @@ impl Applier<'_> {
     /// changes nothing: `'en'::lang` on a `lang` column is `'en'`. PostgreSQL
     /// adds such casts, so pg_dump has them where the SQL that made the
     /// column may not.
+    /// Qualifies calls to the functions of extensions that the schema creates
+    /// with the extension's schema, as pg_dump writes them: so that the
+    /// files and a dump compare equal.
+    fn qualify_extension_names(&self, expr: &mut Expr) {
+        expr::walk_mut(expr, &mut |expr| {
+            if let ExprKind::Function(call) = &mut expr.kind
+                && let [name] = &call.name.0[..]
+                && let Some(known) = super::extensions::with_function(&name.name)
+                && let Some(extension) = self.catalog.extensions.get(known.name)
+            {
+                call.name =
+                    object_name(&QualifiedName::new(extension.installed_in.clone(), name.name.clone()));
+            }
+        });
+    }
+
     fn plain_default(&mut self, value: &Expr, column_type: &DataType) -> Expr {
         if let ExprKind::Cast { expr, data_type } = &value.kind
             && matches!(expr.kind, ExprKind::Literal(ast::Literal::String(_)))
@@ -708,7 +747,9 @@ impl Applier<'_> {
                 return (**expr).clone();
             }
         }
-        value.clone()
+        let mut value = value.clone();
+        self.qualify_extension_names(&mut value);
+        value
     }
 
     fn column_type(&mut self, data_type: &DataType) -> (DataType, Option<&'static str>) {
@@ -973,6 +1014,17 @@ impl Applier<'_> {
         definition.only = false;
         definition.method.get_or_insert_with(|| ident("btree"));
         definition.elements.iter_mut().for_each(normalize_index_element);
+        for element in &mut definition.elements {
+            self.qualify_extension_names(&mut element.expr);
+            if let Some(opclass) = &mut element.opclass
+                && let [name] = &opclass.0[..]
+                && let Some(known) = super::extensions::with_opclass(&name.name)
+                && let Some(extension) = self.catalog.extensions.get(known.name)
+            {
+                *opclass =
+                    object_name(&QualifiedName::new(extension.installed_in.clone(), name.name.clone()));
+            }
+        }
         let index = Index {
             name: name.clone(),
             table,
@@ -2727,6 +2779,7 @@ impl Applier<'_> {
                     return self.err_at(span_of(name), format!("extension {name} does not exist"));
                 };
                 extension.schema = Some(schema.name.clone());
+                extension.installed_in = schema.name.clone();
                 Ok(())
             }
             (object, _) => {

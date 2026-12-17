@@ -254,9 +254,12 @@ impl Differ<'_> {
                 None => {
                     self.select.extensions.insert(name.clone());
                 }
-                Some(before) => {
+                // Every extension comes with a comment, which pg_dump writes and
+                // files leave out: only comments on both sides are compared.
+                Some(before) if before.comment.is_some() && extension.comment.is_some() => {
                     self.comment(bare(ObjectKind::Extension, name), &before.comment, &extension.comment)
                 }
+                Some(_) => {}
             }
         }
         for name in old.extensions.keys().filter(|name| !new.extensions.contains_key(*name)) {

@@ -1224,7 +1224,9 @@ impl<'a> Analyzer<'a> {
             }
             ExprKind::Binary { left, op, right } => {
                 let symbol = op.symbol.as_str();
-                let (mut a, mut b) = self.pair(left, right, |known| operand_hint(symbol, known))?;
+                let (mut a, mut b) = self.pair(left, right, |known| {
+                    extension_hint(symbol, known).unwrap_or_else(|| operand_hint(symbol, known))
+                })?;
                 // Neither side tells: `'%' || @name || '%'` is text, and
                 // `@a + @b` is what the context expects.
                 if a.ty.is_unknown() && b.ty.is_unknown() {
@@ -1244,13 +1246,24 @@ impl<'a> Analyzer<'a> {
                         )?;
                     }
                 }
-                let ty = binary_type(symbol, &a.ty, &b.ty).ok_or_else(|| Error {
-                    message: format!(
-                        "pgc does not know the result type of {} {symbol} {}; add a cast",
-                        a.ty, b.ty
-                    ),
-                    span,
-                })?;
+                let trgm = self.catalog.has_extension("pg_trgm");
+                let ty = extension_binary(symbol, &a.ty, &b.ty, trgm)
+                    .or_else(|| binary_type(symbol, &a.ty, &b.ty))
+                    .ok_or_else(|| {
+                        let text = a.ty.is_text() || b.ty.is_text();
+                        let message = if text && TRGM_OPERATORS.contains(&symbol) && !trgm {
+                            format!(
+                                "{symbol} on text comes from the pg_trgm extension, which the schema does \
+                                 not create: add `create extension pg_trgm;` to the schema"
+                            )
+                        } else {
+                            format!(
+                                "pgc does not know the result type of {} {symbol} {}; add a cast",
+                                a.ty, b.ty
+                            )
+                        };
+                        Error { message, span }
+                    })?;
                 typed(ty, a.nullable || b.nullable)
             }
             ExprKind::Quantified { left, right, .. } => {
@@ -1551,6 +1564,25 @@ impl<'a> Analyzer<'a> {
         if call.name.0.len() > 1 && call.name.0[0].name != "pg_catalog" {
             return error(format!("function {} is not defined in the schema files", call.name), span);
         }
+        if let Some(extension) = crate::schema::extensions::with_function(&name) {
+            if !self.catalog.has_extension(extension.name) {
+                return error(
+                    format!(
+                        "{name}() comes from the {} extension, which the schema does not create: add `{}` \
+                         to the schema",
+                        extension.name,
+                        crate::schema::extensions::create_statement(extension.name)
+                    ),
+                    span,
+                );
+            }
+            let params: Vec<(Type, Option<String>)> =
+                functions::extension_params(&name).into_iter().map(|ty| (ty, None)).collect();
+            let args = self.args(call, Some(&params))?;
+            if let Some(result) = functions::extension_call(&name, &args) {
+                return Ok(result);
+            }
+        }
         let mut args = self.args(call, None)?;
         // Arguments that only their sibling's type can tell, as in
         // `greatest`-like functions and `coalesce`-like aggregates.
@@ -1593,6 +1625,66 @@ fn system_column(name: &str) -> Option<Type> {
 fn is_input(param: &crate::ast::FunctionParam) -> bool {
     use crate::ast::ParamMode;
     !matches!(param.mode, Some(ParamMode::Out))
+}
+
+/// The operators of pg_trgm on text: similarity, then distance.
+const TRGM_OPERATORS: &[&str] = &["%", "<%", "%>", "<<%", "%>>", "<->", "<<->", "<->>", "<<<->", "<->>>"];
+
+/// The type to expect of an operand next to a value of an extension's type.
+fn extension_hint(op: &str, known: &Type) -> Option<Type> {
+    let ext = |name: &str| Type::Extension(name.into());
+    let text = Type::builtin("text");
+    if known.is_extension("ltree") {
+        return Some(match op {
+            "~" => ext("lquery"),
+            "@" => ext("ltxtquery"),
+            "?" => Type::Array(Box::new(ext("lquery"))),
+            _ => ext("ltree"),
+        });
+    }
+    if known.is_extension("hstore") {
+        return Some(match op {
+            "->" | "?" => text,
+            "?|" | "?&" => Type::Array(Box::new(text)),
+            _ => ext("hstore"),
+        });
+    }
+    None
+}
+
+/// The result of an operator on values of extensions' types, or of
+/// pg_trgm's operators on text when the schema creates it.
+fn extension_binary(op: &str, left: &Type, right: &Type, trgm: bool) -> Option<Type> {
+    let bool_type = || Type::builtin("bool");
+    let either = |name: &str| left.is_extension(name) || right.is_extension(name);
+    if either("ltree") || either("lquery") || either("ltxtquery") {
+        return match op {
+            "@>" | "<@" | "~" | "@" | "?" | "=" | "<>" | "<" | ">" | "<=" | ">=" => Some(bool_type()),
+            "||" => Some(Type::Extension("ltree".into())),
+            _ => None,
+        };
+    }
+    if left.is_extension("hstore") {
+        return match op {
+            "->" => Some(match right {
+                Type::Array(_) => Type::Array(Box::new(Type::builtin("text"))),
+                _ => Type::builtin("text"),
+            }),
+            "?" | "?|" | "?&" | "@>" | "<@" | "=" | "<>" => Some(bool_type()),
+            "||" | "-" => Some(Type::Extension("hstore".into())),
+            "%%" | "%#" => Some(Type::Array(Box::new(Type::builtin("text")))),
+            _ => None,
+        };
+    }
+    let text = (left.is_text() || left.is_unknown()) && (right.is_text() || right.is_unknown());
+    if trgm && text && !(left.is_unknown() && right.is_unknown()) && TRGM_OPERATORS.contains(&op) {
+        return Some(if op.contains("->") || op.contains("<-") {
+            Type::builtin("float4")
+        } else {
+            bool_type()
+        });
+    }
+    None
 }
 
 /// The type to expect of an operand, given the type of the other one.

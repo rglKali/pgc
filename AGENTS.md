@@ -117,6 +117,16 @@ Out of scope, by choice:
   and default privileges are about objects not made yet. Grants on each object say the same, in
   the schema file.
 
+### Extensions
+
+Done: pgc knows `pgcrypto`, `uuid-ossp`, `citext`, `ltree`, `hstore` and `pg_trgm`
+(`src/schema/extensions.rs`), and `plpgsql`, which every database has. Their types, functions
+and operator classes are qualified with the extension's schema, as pg_dump writes them, so files
+and dumps compare equal. Queries get the types of their functions and operators, only when the
+schema creates the extension; otherwise the error says which `create extension` to add. The
+comment every extension comes with is compared only when both sides have one. Other extensions
+are kept as written: their types travel as text, their functions need a cast.
+
 ### Safer migrations
 
 Done: `schema gen` writes plain, transactional DDL, with a `-- note:` above each statement that
@@ -147,8 +157,9 @@ Not taken:
 
 ### Later
 
-- **Extensions**: types and functions from extensions, at least `ltree` and `uuid-ossp`. Today their
-  types are kept as written, with a warning.
+- **More extensions**, as people need them: each is an entry in `src/schema/extensions.rs`, the
+  types of its functions in `query::functions::extension_call`, and its operators in
+  `query::extension_binary`.
 - **Triggers and PL/pgSQL**: triggers and the PL/pgSQL functions they call, when the functions are
   defined in the schema files. Functions in C or from elsewhere are out of scope.
 - **PostgreSQL versions**: pgc follows PostgreSQL 18. Later: a target version, for syntax and for
@@ -164,8 +175,8 @@ Not taken:
   `tests/pg/regression.known`.
 - `pgc schema drift` without a record compares a dump with the replayed migrations, and shows
   differences that are only spelling: views whose tables are not qualified with their schema, the
-  `with no data` that pg_dump writes on every materialized view, collations, extension types and
-  comments. `--accept` records the database as it is.
+  `with no data` that pg_dump writes on every materialized view, collations, and comments. Types
+  of extensions that pgc does not know are spelled as written. `--accept` records the database as it is.
 - Removing or reordering enum values needs a new type, which pgc leaves to the user, with a warning.
 - Privileges on the columns of views are not modelled: grant on the whole view. A migration that
   makes an object again restores its grants; one written by hand must do the same.

@@ -238,7 +238,9 @@ passwords out of the file.
 
 pgc models what schemas usually hold: tables, columns, constraints, indexes, views, materialized views,
 sequences, types, domains, functions, triggers, policies, privileges (`grant` and `revoke`), comments,
-schemas and partitions. Statements
+schemas and partitions. It knows the extensions `pgcrypto`, `uuid-ossp`, `citext`, `ltree`, `hstore`
+and `pg_trgm`: their types, functions and operators, in the schema and in queries. Types of other
+extensions are kept as written and passed as text, and their functions need a cast. Statements
 it does not model are listed (`-v`) and ignored, not guessed at. Some changes are left for you to write,
 with a warning that says so: for example, removing values from an enum.
 

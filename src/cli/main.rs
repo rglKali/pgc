@@ -763,7 +763,14 @@ Types: integers are int16, int32 and int64; text is string; timestamps and
 dates are time.Time; uuid is uuid.UUID (github.com/google/uuid); numeric,
 interval and time are pgtype's; json and jsonb are []byte; arrays are slices.
 Values that can be NULL are pointers, except slices, []byte and pgtype values,
-which have a NULL of their own.")]
+which have a NULL of their own.
+
+Extension types: citext and ltree are string; hstore is pgtype.Hstore, which
+pgx must be told about, once per connection (as in pgxpool's AfterConnect):
+
+  var oid uint32
+  err := conn.QueryRow(ctx, \"select 'hstore'::regtype::oid\").Scan(&oid)
+  conn.TypeMap().RegisterType(&pgtype.Type{Name: \"hstore\", OID: oid, Codec: pgtype.HstoreCodec{}})")]
     Go {
         #[command(flatten)]
         schema_setting: SchemaSetting,
@@ -805,6 +812,10 @@ which would run each call on another connection, outside the transaction:
 Types: integers are int, numeric is decimal.Decimal, timestamps are
 datetime.datetime, uuid is uuid.UUID, json and jsonb are str (asyncpg's
 default), arrays are lists. Values that can be NULL are `T | None`.
+Extension types: citext and ltree are str; hstore is dict[str, str | None],
+which asyncpg must be told about, once per connection (as in a pool's init):
+
+  await conn.set_builtin_type_codec(\"hstore\", codec_name=\"pg_contrib.hstore\")
 
 The code passes ruff and ty. For type checkers to know asyncpg's own types,
 install asyncpg-stubs next to asyncpg.")]

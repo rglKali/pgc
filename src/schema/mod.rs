@@ -22,6 +22,7 @@ mod builtin_types;
 mod casts;
 mod diff;
 pub(crate) mod expr;
+pub mod extensions;
 pub mod locks;
 mod names;
 pub mod privileges;
@@ -101,7 +102,11 @@ pub struct Schema {
 #[derive(Debug, Clone, PartialEq)]
 pub struct Extension {
     pub name: String,
+    /// `WITH SCHEMA`, as written.
     pub schema: Option<String>,
+    /// The schema its types and functions are in: the one given, or the
+    /// first of the search path when it was created.
+    pub installed_in: String,
     pub version: Option<String>,
     pub comment: Option<String>,
     order: Order,
@@ -394,6 +399,18 @@ impl Catalog {
         catalog.schemas.insert("public".into(), public);
         catalog.search_path = vec!["public".into()];
         catalog
+    }
+
+    /// The schema of an extension's type, if an extension that the schema
+    /// creates adds a type of this name.
+    pub fn extension_type_schema(&self, name: &str) -> Option<&str> {
+        let known = extensions::with_type(name)?;
+        self.extensions.get(known.name).map(|e| e.installed_in.as_str())
+    }
+
+    /// Whether the schema creates the extension.
+    pub fn has_extension(&self, name: &str) -> bool {
+        self.extensions.contains_key(name)
     }
 
     pub fn table(&self, schema: &str, name: &str) -> Option<&Table> {

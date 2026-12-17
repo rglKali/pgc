@@ -45,8 +45,12 @@ fn go_type(ty: &Type, nullable: bool) -> Result<GoType, String> {
             let element = go_type(element, false)?;
             (GoType { name: format!("[]{}", element.name), imports: element.imports }, true)
         }
-        // Extension types travel as text: ltree, citext and the like.
-        Type::Other(_) => (plain("string"), false),
+        // A map, which is NULL when nil. pgx needs the type registered: see the help.
+        Type::Extension(name) if name == "hstore" => {
+            (with("pgtype.Hstore", "github.com/jackc/pgx/v5/pgtype"), true)
+        }
+        // Other extension types travel as text: citext, ltree and the like.
+        Type::Extension(_) | Type::Other(_) => (plain("string"), false),
         Type::Composite(name) => {
             return Err(format!(
                 "pgc cannot return the composite type {name} yet; select its fields instead"
