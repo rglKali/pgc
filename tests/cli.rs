@@ -142,6 +142,13 @@ fn query_go_and_py_write_code() {
     assert!(go.contains("\tMood *Mood\n"), "{go}");
     assert!(go.contains("\tMoodHappy Mood = \"happy\"\n"), "{go}");
     assert!(
+        go.contains(
+            "type Querier interface {\n\tGetPerson(ctx context.Context, id int64) (GetPersonRow, error)\n"
+        ),
+        "{go}"
+    );
+    assert!(go.contains("var _ Querier = (*Queries)(nil)"), "{go}");
+    assert!(
         go.contains("func (q *Queries) Rename(ctx context.Context, name string, id int64) (int64, error) {"),
         "{go}"
     );

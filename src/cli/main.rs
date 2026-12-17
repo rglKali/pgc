@@ -717,6 +717,18 @@ each result row, and a string type with constants for each enum used.
   q := db.New(pool)              // a *pgxpool.Pool, *pgx.Conn or pgx.Tx
   user, err := q.GetUser(ctx, \"a@example.com\")
 
+In a transaction, run the queries on the transaction:
+
+  tx, err := pool.Begin(ctx)
+  defer tx.Rollback(ctx)         // does nothing once committed
+  q := db.New(tx)                // or q.WithTx(tx)
+  user, err := q.GetUser(ctx, email)
+  err = q.Rename(ctx, name, user.ID)
+  err = tx.Commit(ctx)
+
+Querier is an interface with every method, for code that takes the queries as
+a dependency and for fakes in tests.
+
 Types: integers are int16, int32 and int64; text is string; timestamps and
 dates are time.Time; uuid is uuid.UUID (github.com/google/uuid); numeric,
 interval and time are pgtype's; json and jsonb are []byte; arrays are slices.
@@ -743,7 +755,13 @@ each result row, and an enum.StrEnum for each enum used. Needs Python 3.11.
   user = await queries.get_user(conn, email=\"a@example.com\")
 
 The first argument is an asyncpg connection or pool; parameters are keyword
-arguments. Types: integers are int, numeric is decimal.Decimal, timestamps are
+arguments. In a transaction, pass the connection that runs it, not the pool,
+which would run each call on another connection, outside the transaction:
+
+  async with pool.acquire() as conn, conn.transaction():
+      user = await queries.get_user(conn, email=email)
+      await queries.rename(conn, name=name, id=user.id)
+ Types: integers are int, numeric is decimal.Decimal, timestamps are
 datetime.datetime, uuid is uuid.UUID, json and jsonb are str (asyncpg's
 default), arrays are lists. Values that can be NULL are `T | None`.")]
     Py {

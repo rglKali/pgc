@@ -128,6 +128,8 @@ pub fn generate(package: &str, queries: &[(&Query, &Analysis)]) -> Result<String
     let mut imports: BTreeSet<&'static str> = ["context"].into();
     let mut enum_types = Vec::new();
     let mut body = String::new();
+    // The method signatures, for the Querier interface.
+    let mut signatures = Vec::new();
 
     for (index, (query, analysis)) in queries.iter().enumerate() {
         let fail = |message: String| (index, message);
@@ -202,6 +204,13 @@ pub fn generate(package: &str, queries: &[(&Query, &Analysis)]) -> Result<String
         doc_comment(&name, &doc, &mut body);
         let params = params.join(", ");
         let params = if params.is_empty() { String::new() } else { format!(", {params}") };
+        let result = match query.kind {
+            Kind::One => format!("({row_type}, error)"),
+            Kind::Many => format!("([]{row_type}, error)"),
+            Kind::Exec => "error".to_string(),
+            Kind::ExecRows => "(int64, error)".to_string(),
+        };
+        signatures.push(format!("{name}(ctx context.Context{params}) {result}"));
         match query.kind {
             Kind::One => body.push_str(&format!(
                 "func (q *Queries) {name}(ctx context.Context{params}) ({row_type}, error) {{\n\
@@ -283,6 +292,15 @@ pub fn generate(package: &str, queries: &[(&Query, &Analysis)]) -> Result<String
          \treturn &Queries{db: tx}\n\
          }\n\n",
     );
+    out.push_str(
+        "// Querier has a method for each query: for code that takes the queries as a\n\
+         // dependency, and for fakes of them in tests.\n\
+         type Querier interface {\n",
+    );
+    for signature in &signatures {
+        out.push_str(&format!("\t{signature}\n"));
+    }
+    out.push_str("}\n\nvar _ Querier = (*Queries)(nil)\n\n");
     for (name, labels) in &enum_types {
         let type_name = enum_name(name);
         out.push_str(&format!("// {type_name} is the enum {name}.\ntype {type_name} string\n\n"));

@@ -288,7 +288,10 @@ pub fn generate(queries: &[(&Query, &Analysis)]) -> Result<String, (usize, Strin
     out.push_str("\nimport asyncpg\n\n\n");
     out.push_str(
         "class Connection(typing.Protocol):\n    \
-         \"\"\"Where queries run: an asyncpg connection or pool.\"\"\"\n\n    \
+         \"\"\"Where queries run: an asyncpg connection, or a pool.\n\n    \
+         A pool runs each call on a connection of its own, outside any transaction:\n    \
+         for queries in one transaction, pass the connection that runs it.\n    \
+         \"\"\"\n\n    \
          async def execute(self, query: str, *args: typing.Any) -> str: ...\n\n    \
          async def fetch(self, query: str, *args: typing.Any) -> list[asyncpg.Record]: ...\n\n    \
          async def fetchrow(\n        self, query: str, *args: typing.Any\n    ) -> asyncpg.Record | None: ...\n\n\n",
