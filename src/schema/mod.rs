@@ -19,6 +19,7 @@
 
 mod apply;
 mod builtin_types;
+mod casts;
 mod diff;
 pub(crate) mod expr;
 mod names;

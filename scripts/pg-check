@@ -31,8 +31,8 @@ dump() { "$PG_BIN/pg_dump" -h "$TMP/sock" -U pgc -s -O -x --exclude-schema=pgc "
 # check NAME FROM.sql TO.sql
 check() {
     local name=$1 from=$2 to=$3 work="$TMP/work"
-    rm -rf -- "$work"; mkdir -p "$work/schema" "$work/migrations"
-    cp -- "$from" "$work/migrations/1_from.sql"; cp -- "$to" "$work/schema/to.sql"
+    rm -rf -- "$work"; mkdir -p "$work/db/migrations"
+    cp -- "$from" "$work/db/migrations/1_from.sql"; cp -- "$to" "$work/db/schema.sql"
     psql -d postgres -c "set client_min_messages = warning" -c "drop database if exists a" -c "drop database if exists b" -c "create database a" -c "create database b"
     printf '%-28s ' "$name"
     (

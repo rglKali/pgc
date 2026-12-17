@@ -283,9 +283,10 @@ pub fn generate(
     }
     let path = write_migration(config, name, &plan.current, &plan.changes, reporter)?;
     let count = plan.changes.statements.iter().filter(|s| !matches!(s.kind, StatementKind::Set(_))).count();
-    let review = if plan.changes.warnings.is_empty() { "" } else { " Read the warnings above," };
+    let review =
+        if plan.changes.warnings.is_empty() { "Review it" } else { "Read the warnings above, review it" };
     reporter.info(&format!(
-        "created {} ({count} statement{}).{review} Review it, then run `pgc schema apply`.",
+        "created {} ({count} statement{}). {review}, then run `pgc schema apply`.",
         path.display(),
         plural(count)
     ));

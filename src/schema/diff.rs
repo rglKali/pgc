@@ -8,11 +8,13 @@
 
 use std::collections::BTreeSet;
 
+use super::casts::TypeChange;
 use super::names::{ident, object_name};
 use super::render::{
     Item, ObjectId, Renderer, alter_table, column_def, display_type, identity_options, routine_ref,
 };
 use super::*;
+use crate::ast::ExprKind;
 use crate::ast::{
     AlterColumnAction, AlterDomain, AlterDomainAction, AlterSequence, AlterTableAction, AlterType,
     AlterTypeAction, ColumnConstraint, ColumnConstraintKind, Comment, Drop, EnumPosition, ObjectKind,
@@ -753,15 +755,43 @@ impl Differ<'_> {
         let mut constraint_actions = Vec::new();
         let follows_parent = new.inherited || new_table.partition_of.is_some();
         if (old.data_type != new.data_type || old.collation != new.collation) && !follows_parent {
+            let column = format!("{table}.{}", ident(&new.name));
+            let shown = |data_type: &DataType| display_type(data_type).to_string();
+            let mut using = None;
+            match super::casts::type_change(&old.data_type, &new.data_type) {
+                TypeChange::Safe => {}
+                TypeChange::Converts(note) => {
+                    self.warn(format!("{column} becomes {}: {note}", shown(&new.data_type)))
+                }
+                TypeChange::NeedsUsing => {
+                    // As PostgreSQL's hint has it: an explicit cast.
+                    using = Some(Expr {
+                        kind: ExprKind::Cast {
+                            expr: Box::new(Expr {
+                                kind: ExprKind::Column(ObjectName(vec![ident(&new.name)])),
+                                span: Span::default(),
+                            }),
+                            data_type: Box::new(display_type(&new.data_type)),
+                        },
+                        span: Span::default(),
+                    });
+                    self.warn(format!(
+                        "{column} becomes {}, which PostgreSQL only converts with the USING clause written here: \
+                         it fails if a value does not convert; edit it to convert them otherwise",
+                        shown(&new.data_type)
+                    ));
+                }
+                TypeChange::Unknown => self.warn(format!(
+                    "{column} becomes {}: add a USING clause if PostgreSQL cannot convert the values from {} by itself",
+                    shown(&new.data_type),
+                    shown(&old.data_type)
+                )),
+            }
             actions.push(AlterColumnAction::SetType {
                 data_type: display_type(&new.data_type),
                 collation: new.collation.clone(),
-                using: None,
+                using,
             });
-            self.warn(format!(
-                "changes the type of {table}.{}: add a USING clause if PostgreSQL cannot convert the values by itself",
-                ident(&new.name)
-            ));
         }
         match (&old.generated, &new.generated) {
             (Some(_), None) => actions.push(AlterColumnAction::DropExpression { if_exists: false }),

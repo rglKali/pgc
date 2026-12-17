@@ -77,7 +77,25 @@ fn columns() {
     let warnings = migration.warnings.join("\n");
     assert!(warnings.contains("drops column public.t.old_name"), "{warnings}");
     assert!(warnings.contains("looks renamed to new_name"), "{warnings}");
-    assert!(warnings.contains("changes the type of public.t.id"), "{warnings}");
+    assert!(!warnings.contains("public.t.id"), "int to bigint loses nothing: {warnings}");
+}
+
+#[test]
+fn type_changes_say_what_happens_to_the_values() {
+    let migration = migrate(
+        "CREATE TABLE t (a timestamp, b text, c bigint, d varchar(10));",
+        "CREATE TABLE t (a timestamptz, b integer, c integer, d text);",
+    );
+    let sql = migration.to_sql();
+    assert!(sql.contains("ALTER COLUMN b TYPE integer USING b::integer"), "{sql}");
+    let warnings = migration.warnings.join("\n");
+    assert!(warnings.contains("public.t.a becomes timestamp with time zone: the values are read as times in the session's TimeZone"), "{warnings}");
+    assert!(
+        warnings.contains("public.t.b becomes integer, which PostgreSQL only converts with the USING clause"),
+        "{warnings}"
+    );
+    assert!(warnings.contains("public.t.c becomes integer: fails if a value is out of range"), "{warnings}");
+    assert!(!warnings.contains("public.t.d"), "{warnings}");
 }
 
 #[test]
