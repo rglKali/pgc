@@ -72,9 +72,9 @@ fn desired_with(
 ) -> Option<(Catalog, usize)> {
     if !config.schema.exists() {
         reporter.error(&format!(
-            "no schema files: {} does not exist\n  \
+            "no schema: {} does not exist\n  \
              Put the SQL that creates your schema there, or point to it with --schema, \
-             PGC_SCHEMA or [schema] dir in pgc.toml. `pgc init` sets up a project.",
+             PGC_SCHEMA or [schema] path in pgc.toml. `pgc init` sets up a project.",
             config.schema.display()
         ));
         return None;
@@ -667,6 +667,12 @@ pub fn status(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option
     Some(out)
 }
 
+const SCHEMA_TEMPLATE: &str = "\
+-- The schema as it should be: the create statements for your tables, views,
+-- types and functions. `pgc schema gen` writes the migrations that get a
+-- database there.
+";
+
 pub fn init(config: &Config, reporter: &mut Reporter) -> Option<String> {
     let mut created = Vec::new();
     let config_path = Path::new(crate::config::FILE_NAME);
@@ -676,7 +682,17 @@ pub fn init(config: &Config, reporter: &mut Reporter) -> Option<String> {
     } else if let Some(file) = &config.file {
         reporter.info(&format!("using {}", file.display()));
     }
-    for dir in [&config.schema, &config.migrations, &config.queries] {
+    // The schema is one file unless the setting names a directory.
+    let schema_file = config.schema.extension().is_some_and(|e| e == "sql");
+    if schema_file && !config.schema.exists() {
+        if let Some(parent) = config.schema.parent().filter(|p| !p.as_os_str().is_empty()) {
+            std::fs::create_dir_all(parent).map_err(|e| reporter.io_error(&e)).ok()?;
+        }
+        std::fs::write(&config.schema, SCHEMA_TEMPLATE).map_err(|e| reporter.io_error(&e)).ok()?;
+        created.push(config.schema.display().to_string());
+    }
+    let dirs = [(!schema_file).then_some(&config.schema), Some(&config.migrations), Some(&config.queries)];
+    for dir in dirs.into_iter().flatten() {
         if !dir.exists() {
             std::fs::create_dir_all(dir).map_err(|e| reporter.io_error(&e)).ok()?;
             created.push(format!("{}/", dir.display()));
@@ -686,10 +702,11 @@ pub fn init(config: &Config, reporter: &mut Reporter) -> Option<String> {
         reporter.info("nothing to do: the project is set up");
     } else {
         reporter.info(&format!("created {}", created.join(", ")));
-        reporter.info(
-            "next: write CREATE statements in the schema directory, run `pgc schema gen` to make the first \
-             migration, and `pgc schema apply` to run it.",
-        );
+        reporter.info(&format!(
+            "next: write the schema in {}, run `pgc schema gen` to make the first migration, \
+                 and `pgc schema apply` to run it.",
+            config.schema.display()
+        ));
     }
     Some(String::new())
 }

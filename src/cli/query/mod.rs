@@ -216,10 +216,10 @@ pub fn py(config: &Config, out: Option<PathBuf>, verbose: bool, reporter: &mut R
 /// The template `new` writes.
 fn template(name: &str, kind: Kind) -> String {
     let sql = match kind {
-        Kind::One => "SELECT id, name FROM users WHERE id = @id",
-        Kind::Many => "SELECT id, name FROM users ORDER BY id LIMIT @limit",
-        Kind::Exec => "DELETE FROM users WHERE id = @id",
-        Kind::ExecRows => "UPDATE users SET name = @name WHERE id = @id",
+        Kind::One => "select id, name from users where id = @id",
+        Kind::Many => "select id, name from users order by id limit @limit",
+        Kind::Exec => "delete from users where id = @id",
+        Kind::ExecRows => "update users set name = @name where id = @id",
     };
     format!(
         "-- name: {name} {}\n\

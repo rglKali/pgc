@@ -83,6 +83,7 @@ fn psql_commands_from_pg_dump_are_skipped() {
 fn project(name: &str, files: &[(&str, &str)]) -> std::path::PathBuf {
     let dir = std::env::temp_dir().join(format!("pgc-cli-{name}-{}", std::process::id()));
     let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir_all(&dir).unwrap();
     for (path, text) in files {
         let path = dir.join(path);
         std::fs::create_dir_all(path.parent().unwrap()).unwrap();
@@ -117,7 +118,7 @@ UPDATE people SET name = @name WHERE id = @id;
 
 #[test]
 fn query_check_shows_the_types() {
-    let dir = project("check", &[("schema/s.sql", SCHEMA), ("queries/people.sql", QUERIES)]);
+    let dir = project("check", &[("db/schema.sql", SCHEMA), ("db/queries/people.sql", QUERIES)]);
     let output = pgc_in(&dir, &["query", "check"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     assert_eq!(
@@ -131,7 +132,7 @@ fn query_check_shows_the_types() {
 
 #[test]
 fn query_go_and_py_write_code() {
-    let dir = project("gen", &[("schema/s.sql", SCHEMA), ("queries/people.sql", QUERIES)]);
+    let dir = project("gen", &[("db/schema.sql", SCHEMA), ("db/queries/people.sql", QUERIES)]);
     let output = pgc_in(&dir, &["query", "go", "--out", "internal/store"]);
     assert!(output.status.success(), "{}", text(&output.stderr));
     let go = std::fs::read_to_string(dir.join("internal/store/queries.go")).unwrap();
@@ -157,31 +158,34 @@ fn query_go_and_py_write_code() {
 #[test]
 fn query_errors_point_at_the_query_file() {
     let queries = "-- name: Bad :one\nSELECT id FROM people WHERE name = @some_name AND nope = 1;\n";
-    let dir = project("errors", &[("schema/s.sql", SCHEMA), ("queries/bad.sql", queries)]);
+    let dir = project("errors", &[("db/schema.sql", SCHEMA), ("db/queries/bad.sql", queries)]);
     let output = pgc_in(&dir, &["query", "go"]);
     assert!(!output.status.success());
     let stderr = text(&output.stderr);
-    assert!(stderr.starts_with("error: column nope does not exist\n --> queries/bad.sql:2:51\n"), "{stderr}");
-    assert!(!dir.join("db").exists(), "nothing is written on errors");
+    assert!(
+        stderr.starts_with("error: column nope does not exist\n --> db/queries/bad.sql:2:51\n"),
+        "{stderr}"
+    );
+    assert!(!dir.join("db/queries.go").exists(), "nothing is written on errors");
     std::fs::remove_dir_all(dir).unwrap();
 }
 
 #[test]
 fn query_new_starts_and_extends_files() {
-    let dir = project("new", &[("schema/s.sql", SCHEMA)]);
+    let dir = project("new", &[("db/schema.sql", SCHEMA)]);
     assert!(pgc_in(&dir, &["query", "new", "get_person"]).status.success());
     assert!(
         pgc_in(
             &dir,
-            &["query", "new", "ListPeople", "--returns", "many", "--file", "queries/get_person.sql"]
+            &["query", "new", "ListPeople", "--returns", "many", "--file", "db/queries/get_person.sql"]
         )
         .status
         .success()
     );
-    let file = std::fs::read_to_string(dir.join("queries/get_person.sql")).unwrap();
+    let file = std::fs::read_to_string(dir.join("db/queries/get_person.sql")).unwrap();
     assert!(file.starts_with("-- name: GetPerson :one\n"), "{file}");
     assert!(file.contains("\n\n-- name: ListPeople :many\n"), "{file}");
-    let again = pgc_in(&dir, &["query", "new", "GetPerson", "--file", "queries/get_person.sql"]);
+    let again = pgc_in(&dir, &["query", "new", "GetPerson", "--file", "db/queries/get_person.sql"]);
     assert!(!again.status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }
@@ -191,20 +195,20 @@ fn fmt_formats_files_in_place_and_checks() {
     let dir = project(
         "fmt",
         &[
-            ("schema/s.sql", "CREATE TABLE t (id BIGINT PRIMARY KEY);\n"),
-            ("queries/q.sql", "-- name: Get :one\nSELECT id FROM t WHERE id = @id;\n"),
-            ("migrations/1_init.sql", "CREATE TABLE t (id BIGINT PRIMARY KEY);\n"),
+            ("db/schema.sql", "CREATE TABLE t (id BIGINT PRIMARY KEY);\n"),
+            ("db/queries/q.sql", "-- name: Get :one\nSELECT id FROM t WHERE id = @id;\n"),
+            ("db/migrations/1_init.sql", "CREATE TABLE t (id BIGINT PRIMARY KEY);\n"),
         ],
     );
     let check = pgc_in(&dir, &["fmt", "--check"]);
     assert!(!check.status.success());
-    assert_eq!(text(&check.stdout), "schema/s.sql\nqueries/q.sql\n");
+    assert_eq!(text(&check.stdout), "db/schema.sql\ndb/queries/q.sql\n");
     assert!(pgc_in(&dir, &["fmt"]).status.success());
-    let schema = std::fs::read_to_string(dir.join("schema/s.sql")).unwrap();
+    let schema = std::fs::read_to_string(dir.join("db/schema.sql")).unwrap();
     assert_eq!(schema, "create table t (\n    id bigint primary key\n);\n");
-    let queries = std::fs::read_to_string(dir.join("queries/q.sql")).unwrap();
+    let queries = std::fs::read_to_string(dir.join("db/queries/q.sql")).unwrap();
     assert_eq!(queries, "-- name: Get :one\nselect id from t where id = @id;\n");
-    let migration = std::fs::read_to_string(dir.join("migrations/1_init.sql")).unwrap();
+    let migration = std::fs::read_to_string(dir.join("db/migrations/1_init.sql")).unwrap();
     assert_eq!(migration, "CREATE TABLE t (id BIGINT PRIMARY KEY);\n", "migrations are left alone");
     assert!(pgc_in(&dir, &["fmt", "--check"]).status.success());
     let upper = pgc(&["fmt", "--keywords", "upper", "-"], "select 1");
@@ -217,20 +221,20 @@ fn lint_reports_fixes_and_explains() {
     let dir = project(
         "lint",
         &[
-            ("schema/s.sql", "create table t (id bigint primary key, at timestamp);\n"),
-            ("queries/q.sql", "-- name: Get :many\nselect id from t x where at = null;\n"),
+            ("db/schema.sql", "create table t (id bigint primary key, at timestamp);\n"),
+            ("db/queries/q.sql", "-- name: Get :many\nselect id from t x where at = null;\n"),
         ],
     );
     let output = pgc_in(&dir, &["lint"]);
     assert!(!output.status.success());
     let stderr = text(&output.stderr);
-    assert!(stderr.contains("warning: at is a timestamp without time zone: use timestamptz [prefer-timestamptz]\n --> schema/s.sql:1:40"), "{stderr}");
+    assert!(stderr.contains("warning: at is a timestamp without time zone: use timestamptz [prefer-timestamptz]\n --> db/schema.sql:1:40"), "{stderr}");
     assert!(stderr.contains("[null-comparison]") && stderr.contains("[unused-alias]"), "{stderr}");
     assert!(stderr.contains("3 problems left, 2 fixable with --fix"), "{stderr}");
 
     let fixed = pgc_in(&dir, &["lint", "--fix", "--ignore", "prefer-timestamptz"]);
     assert!(fixed.status.success(), "{}", text(&fixed.stderr));
-    let query = std::fs::read_to_string(dir.join("queries/q.sql")).unwrap();
+    let query = std::fs::read_to_string(dir.join("db/queries/q.sql")).unwrap();
     assert_eq!(query, "-- name: Get :many\nselect id from t where at is null;\n");
 
     let explain = pgc_in(&dir, &["lint", "--explain", "null-comparison"]);
@@ -248,8 +252,8 @@ fn gen_writes_a_down_file_that_check_verifies() {
     let dir = project(
         "updown",
         &[
-            ("schema/s.sql", "create table users (id bigint primary key, email text);\n"),
-            ("migrations/1_init.sql", "create table users (id bigint primary key);\n"),
+            ("db/schema.sql", "create table users (id bigint primary key, email text);\n"),
+            ("db/migrations/1_init.sql", "create table users (id bigint primary key);\n"),
         ],
     );
     let generated = pgc_in(&dir, &["schema", "gen", "email"]);
@@ -277,5 +281,30 @@ fn gen_writes_a_down_file_that_check_verifies() {
     std::fs::remove_file(&up).unwrap();
     let orphan = pgc_in(&dir, &["schema", "check"]);
     assert!(text(&orphan.stderr).contains("_email.up.sql for it to undo"), "{}", text(&orphan.stderr));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn init_sets_up_the_db_directory() {
+    let dir = project("init", &[]);
+    let output = pgc_in(&dir, &["init"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    for path in ["pgc.toml", "db/schema.sql", "db/migrations", "db/queries"] {
+        assert!(dir.join(path).exists(), "{path}");
+    }
+    std::fs::write(dir.join("db/schema.sql"), "create table t (id bigint primary key);\n").unwrap();
+    let generated = pgc_in(&dir, &["schema", "gen", "init"]);
+    assert!(text(&generated.stdout).starts_with("db/migrations/"), "{}", text(&generated.stderr));
+    let new = pgc_in(&dir, &["query", "new", "GetT"]);
+    assert_eq!(text(&new.stdout), "db/queries/get_t.sql\n");
+    std::fs::remove_dir_all(dir).unwrap();
+
+    // The older name of [schema] path, with a directory of files.
+    let dir = project(
+        "olddir",
+        &[("pgc.toml", "[schema]\ndir = \"sql\"\n"), ("sql/a.sql", "create table t (a int);\n")],
+    );
+    let diff = pgc_in(&dir, &["schema", "diff"]);
+    assert!(text(&diff.stdout).starts_with("create table public.t"), "{}", text(&diff.stderr));
     std::fs::remove_dir_all(dir).unwrap();
 }

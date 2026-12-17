@@ -16,6 +16,8 @@ from the user's side. This file is for whoever changes it.
   what was chosen, rather than adding an option.
 - **Plain SQL in, plain SQL out.** Migrations are SQL files a person can read and edit. Queries are
   explicit SQL in `.sql` files: no query builder, and no generated per-table CRUD.
+- **One `db/` directory**, as dbmate has it: `db/schema.sql` (or a directory, with `[schema] path`),
+  `db/migrations/`, `db/queries/`, and the generated `db/queries.go` or `db/queries.py`.
 - **Lower case SQL.** pgc writes keywords in lower case by default: in `fmt`, generated migrations, lint
   fixes, help and docs.
 - **Never guess silently.** What pgc does not model is reported as ignored. What it cannot do safely is
@@ -87,6 +89,24 @@ Add a pair when changing the diff. Run it before committing diff or model change
 
 ## Roadmap
 
+Migrations stay explicit: the schema file is compared with what the migration files make, and the files
+are what runs everywhere. The first three items cover what comparing with a live database would do
+better, without giving that up.
+
+- **`pgc schema squash`**: a schema that changes with nearly every commit gathers hundreds of
+  migrations. squash replaces the old ones with one baseline migration rendered from the model. It
+  needs:
+  - a choice of which migrations to squash (`--through VERSION`), never ones some database may not
+    have run yet;
+  - a baseline that names the migrations it replaces, so that `apply` treats a database that ran all
+    of them as having run the baseline, and runs the baseline on a new database;
+  - down files across the squashed range dropped, as the baseline's down undoes everything.
+- **`pgc schema drift`**: reads a live database with `pg_dump --schema-only`, parses it with pgc's own
+  parser, and reports where the database differs from what its applied migrations make, such as an
+  `alter table` someone ran by hand. Read-only.
+- **`pgc schema push`**: for throwaway development databases. It diffs the schema file against the live
+  database and runs the result, with no migration file. It refuses a database that has
+  `pgc.migrations` records, so that it can never touch a real environment.
 - **Extensions**: types and functions from extensions, at least `ltree` and `uuid-ossp`. Today their
   types are kept as written, with a warning.
 - **Triggers and PL/pgSQL**: triggers and the PL/pgSQL functions they call, when the functions are

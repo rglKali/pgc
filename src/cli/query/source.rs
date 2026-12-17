@@ -3,7 +3,7 @@
 //! ```sql
 //! -- name: GetUser :one
 //! -- Finds a user by e-mail.
-//! SELECT id, name FROM users WHERE email = @email;
+//! select id, name from users where email = @email;
 //! ```
 
 use pgc::ast::Span;
