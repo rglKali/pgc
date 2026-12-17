@@ -144,6 +144,10 @@ impl<'a> Parser<'a> {
                 self.bump();
                 Ok(StatementKind::Set(self.parse_set_variable()?))
             }
+            K::Reset => {
+                self.bump();
+                Ok(StatementKind::Set(self.parse_reset()?))
+            }
             K::Do => self.parse_do(),
             K::Begin | K::Commit | K::End | K::Rollback | K::Abort => {
                 self.bump();
@@ -209,6 +213,20 @@ impl<'a> Parser<'a> {
         }
         let values = if self.eat(K::Default) { vec![] } else { self.comma_separated(Self::parse_set_value)? };
         Ok(SetVariable { local, name, values })
+    }
+
+    /// `RESET name`, which is `SET name TO DEFAULT`.
+    fn parse_reset(&mut self) -> Result<SetVariable> {
+        if self.at(K::All) || self.at_all(&[K::Session, K::Authorization]) {
+            return self.unsupported("this form of RESET");
+        }
+        let start = self.start();
+        let name = if self.eat_all(&[K::Time, K::Zone]) {
+            ObjectName(vec![Ident { name: "timezone".into(), span: self.span_from(start) }])
+        } else {
+            self.parse_object_name()?
+        };
+        Ok(SetVariable { local: false, name, values: vec![] })
     }
 
     fn parse_set_value(&mut self) -> Result<Literal> {

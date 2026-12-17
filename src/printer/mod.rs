@@ -189,8 +189,30 @@ impl Display for SetVariable {
     fn fmt(&self, f: &mut Formatter<'_>) -> fmt::Result {
         flag(f, self.local, "LOCAL ")?;
         write!(f, "{} = ", self.name)?;
-        if self.values.is_empty() { f.write_str("DEFAULT") } else { List(&self.values).fmt(f) }
+        if self.values.is_empty() {
+            return f.write_str("DEFAULT");
+        }
+        for (i, value) in self.values.iter().enumerate() {
+            if i > 0 {
+                f.write_str(", ")?;
+            }
+            match value {
+                // A word reads the same as a string here, as in `search_path = public`.
+                Literal::String(word) if is_set_word(word) => f.write_str(word)?,
+                other => other.fmt(f)?,
+            }
+        }
+        Ok(())
     }
+}
+
+/// Whether a `SET` value can be written as a bare word.
+fn is_set_word(word: &str) -> bool {
+    let category = Keyword::lookup(word).map(|k| k.category());
+    let allowed =
+        matches!(category, None | Some(Category::Unreserved | Category::ColumnName | Category::TypeFuncName))
+            || matches!(word, "true" | "false" | "on");
+    allowed && is_plain_word(word)
 }
 
 impl Display for DoBlock {

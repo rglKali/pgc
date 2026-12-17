@@ -136,9 +136,12 @@ fn other_ddl() {
     unchanged("CREATE TYPE mood AS ENUM ('sad', 'it''s ok')");
     unchanged("CREATE DOMAIN d AS text COLLATE \"C\" NOT NULL CHECK (value <> '')");
     unchanged("CREATE OR REPLACE VIEW v WITH (security_invoker = true) AS SELECT 1 WITH LOCAL CHECK OPTION");
-    unchanged(
+    // A word in SET is the same as a string, and is printed as a word.
+    prints(
         "CREATE FUNCTION f(a integer, OUT b text) RETURNS text LANGUAGE sql STABLE SET x = 'y' AS $$SELECT 1$$",
+        "CREATE FUNCTION f(a integer, OUT b text) RETURNS text LANGUAGE sql STABLE SET x = y AS $$SELECT 1$$",
     );
+    unchanged("SET search_path = public, 'Weird', ''");
     unchanged("CREATE TRIGGER t BEFORE INSERT OR UPDATE OF a ON b FOR EACH ROW EXECUTE FUNCTION f('x')");
     unchanged("CREATE POLICY p ON t AS RESTRICTIVE FOR SELECT TO PUBLIC USING (a = CURRENT_USER)");
     unchanged(

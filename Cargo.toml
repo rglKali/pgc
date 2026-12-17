@@ -2,5 +2,17 @@
 name = "pgc"
 version = "0.1.0"
 edition = "2024"
+description = "A PostgreSQL DDL parser and schema model"
+
+[features]
+default = ["cli"]
+# The `pgc` command. Turn off default features to use only the library.
+cli = ["dep:clap"]
 
 [dependencies]
+clap = { version = "4.6.10", features = ["derive"], optional = true }
+
+[[bin]]
+name = "pgc"
+path = "src/bin/pgc/main.rs"
+required-features = ["cli"]
