@@ -89,8 +89,9 @@ pub struct Error {
     pub span: Span,
 }
 
-/// The queries of a file.
-pub fn queries(file: usize, source: &Source) -> Result<Vec<Query>, Error> {
+/// The queries of a file, and an error for each one that is not right,
+/// which is left out: one mistake does not hide the others.
+pub fn queries(file: usize, source: &Source) -> (Vec<Query>, Vec<Error>) {
     let text = &source.text;
     let error = |message: String, start: usize, end: usize| Error { message, span: Span { start, end } };
     // The start of each name line.
@@ -104,13 +105,11 @@ pub fn queries(file: usize, source: &Source) -> Result<Vec<Query>, Error> {
     }
     if starts.is_empty() && !text.trim().is_empty() {
         let first = text.len() - text.trim_start().len();
-        return Err(error(
-            "queries need a name line before them, such as `-- name: GetUser :one`".into(),
-            first,
-            first,
-        ));
+        let message = "queries need a name line before them, such as `-- name: GetUser :one`";
+        return (vec![], vec![error(message.into(), first, first)]);
     }
     let mut queries = Vec::new();
+    let mut errors = Vec::new();
     for (i, &start) in starts.iter().enumerate() {
         let end = starts.get(i + 1).copied().unwrap_or(text.len());
         let block = &text[start..end];
@@ -119,29 +118,32 @@ pub fn queries(file: usize, source: &Source) -> Result<Vec<Query>, Error> {
         let words: Vec<&str> = line["-- name:".len()..].split_whitespace().collect();
         let name_span = Span { start, end: start + line_end };
         let [name, kind] = words[..] else {
-            return Err(error(
+            errors.push(error(
                 "a name line is `-- name: <Name> <:one|:many|:exec|:execrows>`".into(),
                 start,
                 start + line_end,
             ));
+            continue;
         };
         let Some(kind) = Kind::parse(kind) else {
-            return Err(error(
+            errors.push(error(
                 format!("`{kind}` is not a query kind: use :one, :many, :exec or :execrows"),
                 start,
                 start + line_end,
             ));
+            continue;
         };
         if !name.chars().next().is_some_and(|c| c.is_ascii_alphabetic())
             || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_')
         {
-            return Err(error(
+            errors.push(error(
                 format!(
                     "`{name}` is not a query name: use letters, digits and underscores, starting with a letter"
                 ),
                 start,
                 start + line_end,
             ));
+            continue;
         }
         // Comment lines right after the name line document the query.
         let mut doc = Vec::new();
@@ -164,11 +166,17 @@ pub fn queries(file: usize, source: &Source) -> Result<Vec<Query>, Error> {
         let leading = body.len() - body.trim_start().len();
         let sql_text = body.trim().trim_end_matches(';').trim_end();
         if sql_text.is_empty() {
-            return Err(error(format!("query {name} has no SQL"), start, start + line_end));
+            errors.push(error(format!("query {name} has no SQL"), start, start + line_end));
+            continue;
         }
         let offset = body_start + leading;
-        let (sql, named_params, shifts) = named_parameters(sql_text)
-            .map_err(|(message, at)| error(message, offset + at, offset + at + 1))?;
+        let (sql, named_params, shifts) = match named_parameters(sql_text) {
+            Ok(rewritten) => rewritten,
+            Err((message, at)) => {
+                errors.push(error(message, offset + at, offset + at + 1));
+                continue;
+            }
+        };
         queries.push(Query {
             file,
             name: name.to_string(),
@@ -182,7 +190,7 @@ pub fn queries(file: usize, source: &Source) -> Result<Vec<Query>, Error> {
             name_span,
         });
     }
-    Ok(queries)
+    (queries, errors)
 }
 
 /// Replaces `@name` with `$1`, `$2` and so on, the same number for the same

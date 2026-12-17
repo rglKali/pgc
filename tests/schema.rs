@@ -221,7 +221,7 @@ fn errors_point_at_the_problem() {
 #[test]
 fn notes_say_what_was_left_out() {
     let mut catalog = Catalog::new();
-    let sql = "CREATE TABLE t (a int); GRANT SELECT ON t TO public; INSERT INTO t VALUES (1);
+    let sql = "CREATE TABLE t (a int); GRANT app TO someone; INSERT INTO t VALUES (1);
                ALTER TABLE t OWNER TO someone; CREATE TABLE t2 (x unknown_type);";
     let mut notes = Vec::new();
     for statement in pgc::parse(sql).unwrap() {
@@ -231,7 +231,7 @@ fn notes_say_what_was_left_out() {
     assert_eq!(
         summary,
         [
-            (NoteKind::Ignored, "privileges are not part of the schema model"),
+            (NoteKind::Ignored, "role membership belongs to the server, not to the schema"),
             (NoteKind::Ignored, "data changes are not part of the schema model"),
             (NoteKind::Ignored, "ownership is not part of the schema model"),
             (

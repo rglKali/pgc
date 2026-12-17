@@ -44,7 +44,7 @@ fn parse_errors_show_the_source() {
 fn schema_summarises_and_counts_what_it_ignored() {
     let output = pgc(
         &["schema", "show", "-"],
-        "CREATE TABLE users (id serial PRIMARY KEY);\nGRANT SELECT ON users TO public;\n",
+        "CREATE TABLE users (id serial PRIMARY KEY);\nALTER DEFAULT PRIVILEGES GRANT SELECT ON TABLES TO public;\n",
     );
     assert!(output.status.success());
     assert_eq!(
@@ -54,7 +54,7 @@ fn schema_summarises_and_counts_what_it_ignored() {
     );
     assert_eq!(
         text(&output.stderr),
-        "note: ignored 1 statement (-v lists them):\n     1  privileges are not part of the schema model\n"
+        "note: ignored 1 statement (-v lists them):\n     1  default privileges are not part of the schema model: grant on each object instead\n"
     );
 }
 
@@ -236,7 +236,15 @@ fn fmt_formats_files_in_place_and_checks() {
     );
     let check = pgc_in(&dir, &["fmt", "--check"]);
     assert!(!check.status.success());
-    assert_eq!(text(&check.stdout), "db/schema.sql\ndb/queries/q.sql\n");
+    assert!(
+        text(&check.stderr).contains("error: db/queries/q.sql: not formatted"),
+        "{}",
+        text(&check.stderr)
+    );
+    let json = pgc_in(&dir, &["fmt", "--check", "--format", "json"]);
+    let json: serde_json::Value = serde_json::from_slice(&json.stdout).unwrap();
+    assert_eq!(json["unformatted"], serde_json::json!(["db/schema.sql", "db/queries/q.sql"]));
+    assert_eq!(json["messages"][0]["file"], "db/schema.sql");
     assert!(pgc_in(&dir, &["fmt"]).status.success());
     let schema = std::fs::read_to_string(dir.join("db/schema.sql")).unwrap();
     assert_eq!(schema, "create table t (\n    id bigint primary key\n);\n");
@@ -506,5 +514,48 @@ fn one_generated_file_per_query_file() {
     std::fs::rename(dir.join("db/queries/store.sql"), dir.join("db/queries/store_test.sql")).unwrap();
     let output = pgc_in(&dir, &["query", "go"]);
     assert!(text(&output.stderr).contains("as tests"), "{}", text(&output.stderr));
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn check_finds_stale_generated_code() {
+    let dir = project(
+        "stale",
+        &[
+            ("db/schema.sql", "create table t (\n    id bigint primary key\n);\n"),
+            ("db/migrations/1_init.sql", "create table t (id bigint primary key);\n"),
+            ("db/queries/q.sql", "-- name: Get :one\nselect id from t where id = @id;\n"),
+            ("db/queries/misc.sql", "-- name: Count :one\nselect count(*) from t;\n"),
+        ],
+    );
+    assert!(pgc_in(&dir, &["query", "py"]).status.success());
+    let ok = pgc_in(&dir, &["check"]);
+    assert!(ok.status.success(), "{}", text(&ok.stderr));
+    std::fs::remove_file(dir.join("db/queries/misc.sql")).unwrap();
+    let stale = pgc_in(&dir, &["check"]);
+    assert!(!stale.status.success());
+    let stderr = text(&stale.stderr);
+    assert!(stderr.contains("error: db/misc.py: stale, as its query file is gone"), "{stderr}");
+    assert!(stderr.contains("failed: code"), "{stderr}");
+    // --check writes nothing.
+    assert!(!pgc_in(&dir, &["query", "py", "--check"]).status.success());
+    assert!(dir.join("db/misc.py").exists());
+    assert!(pgc_in(&dir, &["query", "py"]).status.success());
+    assert!(pgc_in(&dir, &["query", "py", "--check"]).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn one_bad_query_does_not_hide_the_others() {
+    let queries = "-- name: A :one\nselect id from t where id = @id and id = $1;\n\n\
+                   -- name: B :one\nselect nope from t;\n";
+    let dir = project(
+        "bad-queries",
+        &[("db/schema.sql", "create table t (id bigint primary key);\n"), ("db/queries/q.sql", queries)],
+    );
+    let output = pgc_in(&dir, &["query", "check"]);
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("use either @name or $1"), "{stderr}");
+    assert!(stderr.contains("column nope does not exist"), "{stderr}");
     std::fs::remove_dir_all(dir).unwrap();
 }

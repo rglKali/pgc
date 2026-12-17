@@ -65,9 +65,12 @@ impl Catalog {
                 detaches.push((None, kind));
             }
         }
+        // Privileges are compared last, on what the migration makes: an object
+        // that it drops and creates again starts with the default ones.
+        let (old, new) = (detached.with_default_privileges(), target.with_default_privileges());
         let mut differ = Differ {
-            old: &detached,
-            new: target,
+            old: &old,
+            new: &new,
             r: Renderer::default(),
             drops: Default::default(),
             warnings: vec![],
@@ -76,9 +79,19 @@ impl Catalog {
         };
         differ.run();
         let Differ { mut r, drops, warnings, select, .. } = differ;
-        r.add(target, &|id| select.contains(id));
+        r.add(&new, &|id| select.contains(id));
         r.first = detaches.into_iter().chain(drops.into_iter().flatten()).collect();
-        let statements = r.finish();
+        let mut statements = r.finish();
+        let mut after = detached.clone();
+        for statement in &statements {
+            // Statements the model cannot apply leave the privileges as they were.
+            let _ = after.apply(statement);
+        }
+        statements.extend(
+            privileges::changes(&after, target)
+                .into_iter()
+                .map(|kind| Statement { kind, span: Default::default() }),
+        );
         // Only `SET` statements: nothing changes.
         let statements = if statements.iter().all(|s| matches!(s.kind, StatementKind::Set(_))) {
             vec![]

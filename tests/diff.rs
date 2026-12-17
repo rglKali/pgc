@@ -305,3 +305,73 @@ fn reads_a_schema_as_pg_dump_writes_it() {
     let other = files.replace("DEFAULT '{}'", "DEFAULT '{}'::json");
     assert!(!migrate(files, &other).is_empty());
 }
+
+#[test]
+fn grants_and_revokes() {
+    let base = "create schema s;
+        create table s.t (id int primary key, a text, secret text);
+        create view s.v as select id, a from s.t;
+        create sequence s.q;
+        create function s.f(x int) returns int language sql as 'select x';
+        create type s.mood as enum ('a');";
+    let granted = format!(
+        "{base}
+        grant usage on schema s to app, ro;
+        grant select, insert, update, delete on s.t to app;
+        grant select (id, a) on s.t to ro;
+        grant update (a) on s.t to ro with grant option;
+        grant select on s.v to ro;
+        grant usage on sequence s.q to app;
+        revoke execute on function s.f(int) from public;
+        grant execute on function s.f to app;
+        revoke usage on type s.mood from public;"
+    );
+    let sql = migrate(base, &granted).to_sql();
+    for expected in [
+        "GRANT USAGE ON SCHEMA s TO app;",
+        "GRANT SELECT, INSERT, UPDATE, DELETE ON TABLE s.t TO app;",
+        "GRANT SELECT (a) ON TABLE s.t TO ro;",
+        "GRANT UPDATE (a) ON TABLE s.t TO ro WITH GRANT OPTION;",
+        "REVOKE EXECUTE ON FUNCTION s.f(x integer) FROM PUBLIC;",
+        "REVOKE USAGE ON TYPE s.mood FROM PUBLIC;",
+    ] {
+        assert!(sql.to_uppercase().contains(&expected.to_uppercase()), "{expected} in:\n{sql}");
+    }
+    let sql = migrate(&granted, base).to_sql();
+    assert!(sql.contains("GRANT EXECUTE ON FUNCTION s.f(x integer) TO PUBLIC;"), "{sql}");
+    assert!(sql.contains("REVOKE SELECT (a), UPDATE (a) ON TABLE s.t FROM ro;"), "{sql}");
+
+    // Taking only the grant option keeps the privilege.
+    let fewer =
+        granted.replace("grant update (a) on s.t to ro with grant option;", "grant update (a) on s.t to ro;");
+    let sql = migrate(&granted, &fewer).to_sql();
+    assert_eq!(sql.trim(), "REVOKE GRANT OPTION FOR UPDATE (a) ON TABLE s.t FROM ro;");
+
+    // A view made again keeps nothing of what was granted on it.
+    let changed = granted.replace("select id, a from s.t", "select id from s.t");
+    migrate(&granted, &changed);
+
+    // Revoking on a table revokes on its columns too; ALL means every privilege.
+    let all = format!(
+        "{base} grant all on s.t to ro; grant select (a) on s.t to ro; revoke select on s.t from ro;"
+    );
+    let only =
+        format!("{base} grant insert, update, delete, truncate, references, trigger, maintain on s.t to ro;");
+    assert!(migrate(&all, &only).is_empty());
+    let all = format!("{base} grant all on all tables in schema s to ro;");
+    let each = format!("{base} grant all on s.t, s.v to ro;");
+    assert!(migrate(&all, &each).is_empty());
+}
+
+#[test]
+fn grant_errors() {
+    let fails = |sql: &str, message: &str| {
+        let mut catalog = Catalog::new();
+        let error = pgc::parse(sql).unwrap().iter().find_map(|s| catalog.apply(s).err()).expect(sql);
+        assert!(error.message.contains(message), "{}", error.message);
+    };
+    fails("grant select on nope to app;", "relation nope does not exist");
+    fails("create table t (a int); grant execute on t to app;", "invalid privilege type execute for table");
+    fails("create table t (a int); grant select (b) on t to app;", "column b of public.t does not exist");
+    fails("create table t (a int); grant select on t to current_user;", "name the role instead");
+}

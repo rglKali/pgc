@@ -153,6 +153,22 @@ impl Reporter {
         eprintln!("{}", self.heading(level, message));
     }
 
+    /// A message about a whole file: in JSON, the file is a field of its own.
+    pub fn in_file(&mut self, label: &str, file: &str, message: &str) {
+        let level = match label {
+            "error" => Level::Error,
+            "warning" => Level::Warning,
+            _ => Level::Note,
+        };
+        self.failed |= matches!(level, Level::Error);
+        if let Some(json) = &mut self.json {
+            json.messages
+                .push(serde_json::json!({ "level": level.label(), "message": message, "file": file }));
+            return;
+        }
+        eprintln!("{}", self.heading(level, &format!("{file}: {message}")));
+    }
+
     pub fn io_error(&mut self, error: &std::io::Error) {
         self.message("error", &error.to_string());
     }

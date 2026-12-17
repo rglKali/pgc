@@ -1,0 +1,18 @@
+create schema s;
+create table s.t (id bigint generated always as identity primary key, a text, secret text);
+create view s.v as select id from s.t;
+create sequence s.q;
+create function s.f(x int) returns int language sql as 'select x';
+create type s.mood as enum ('a');
+grant usage on schema s to app, ro;
+grant select, insert, update, delete on s.t to app;
+grant select (id, a) on s.t to ro;
+grant update (a) on s.t to ro;
+grant select on s.v to ro;
+grant usage on sequence s.q to app;
+grant usage on all sequences in schema s to ro;
+revoke execute on function s.f(int) from public;
+grant execute on function s.f to app;
+revoke usage on type s.mood from public;
+revoke create on schema public from public;
+revoke usage on schema public from public;

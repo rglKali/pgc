@@ -366,10 +366,11 @@ pub fn check(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<
         return None;
     }
     for migration in plan.migrations.iter().filter(|m| m.review) {
-        reporter.error(&format!(
-            "{} waits for a review: read its warnings, deal with them, and delete its `-- pgc:review` line",
-            migration.path.display()
-        ));
+        reporter.in_file(
+            "error",
+            &migration.path.display().to_string(),
+            "waits for a review: read its warnings, deal with them, and delete its `-- pgc:review` line",
+        );
     }
     if reporter.failed() {
         return None;
@@ -524,6 +525,22 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
     let plan = plan(config, verbose, reporter)?;
     let mut output = String::new();
     let mut migrations = plan.migrations;
+    let url = config.database_url.as_deref().unwrap_or_default();
+    // Everything that can stop apply is checked before it writes a migration:
+    // a database that drifted, and roles that the server does not have.
+    let mut checked = None;
+    if !dry_run && (generate || plan.changes.statements.is_empty()) {
+        let mut state = database_state(config, &migrations, reporter)?;
+        let mut statements: Vec<_> = state
+            .pending
+            .iter()
+            .flat_map(|&i| pgc::parse(&migrations[i].source.text).unwrap_or_default())
+            .collect();
+        statements.extend(plan.changes.statements.iter().cloned());
+        check_roles(&mut state.client, &statements, reporter)?;
+        refuse_drift(url, &migrations, &mut state, reporter)?;
+        checked = Some(state);
+    }
     if !plan.changes.statements.is_empty() {
         show_warnings(&plan.changes, reporter);
         if !generate {
@@ -561,7 +578,11 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
         show_warnings(&plan.changes, reporter);
     }
 
-    let mut state = database_state(config, &migrations, reporter)?;
+    // With a new migration, the database's state is read again, to include it.
+    let mut state = match checked {
+        Some(state) if plan.changes.statements.is_empty() => state,
+        _ => database_state(config, &migrations, reporter)?,
+    };
     if state.pending.is_empty() {
         if output.is_empty() {
             reporter.info(&format!(
@@ -579,12 +600,16 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
         .map(|&i| migrations[i].path.display().to_string())
         .collect();
     if !waiting.is_empty() && !dry_run {
+        for path in &waiting {
+            reporter.in_file(
+                "error",
+                path,
+                "waits for a review: read its warnings, deal with them, and delete its `-- pgc:review` line",
+            );
+        }
         reporter.error(&format!(
-            "stopped: nothing was applied, as {} for a review. Read the warnings in {}, deal with \
-             them, and delete the `-- pgc:review` line:\n  {}",
+            "stopped: nothing was applied, as {} for a review",
             if waiting.len() == 1 { "a migration waits" } else { "migrations wait" },
-            if waiting.len() == 1 { "it" } else { "each" },
-            waiting.join("\n  ")
         ));
         return None;
     }
@@ -609,8 +634,6 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
         ));
         return Some(output);
     }
-    let url = config.database_url.as_deref().unwrap_or_default();
-    refuse_drift(url, &migrations, &mut state, reporter)?;
     for &i in &state.pending {
         let migration = &migrations[i];
         let started = std::time::Instant::now();
@@ -680,6 +703,32 @@ fn find_drift(
             Some(Drift { expected, live, exact: false })
         }
     }
+}
+
+/// Stops before anything runs if statements name roles that the server does
+/// not have: pgc does not create roles, which belong to the server.
+fn check_roles(
+    client: &mut postgres::Client,
+    statements: &[pgc::ast::Statement],
+    reporter: &mut Reporter,
+) -> Option<()> {
+    let roles = migrations::named_roles(statements);
+    let missing = migrations::missing_roles(client, &roles).map_err(|e| reporter.error(&e)).ok()?;
+    if missing.is_empty() {
+        return Some(());
+    }
+    let ident = |name: &str| pgc::ast::Ident { name: name.to_string(), span: Default::default() }.to_string();
+    let creates: Vec<String> =
+        missing.iter().map(|role| format!("  create role {} nologin;", ident(role))).collect();
+    reporter.error(&format!(
+        "stopped: nothing was changed, as the schema grants to {} that the server does not have: {}.\n  \
+         Roles belong to the server, not to the schema, so pgc does not create them. Create them with your \
+         infrastructure tooling, or for development:\n{}",
+        if missing.len() == 1 { "a role" } else { "roles" },
+        missing.join(", "),
+        creates.join("\n")
+    ));
+    None
 }
 
 /// Records the database's schema, after `apply` or `down` changed it.
@@ -810,12 +859,15 @@ pub struct DevOptions {
 pub fn dev(config: &Config, options: &DevOptions, reporter: &mut Reporter) -> Option<String> {
     let url = database_url(config, reporter)?;
     let (target, _) = desired(config, options.verbose, reporter)?;
-    let mut client = migrations::connect(url).map_err(|e| reporter.error(&e)).ok()?;
+    let (mut client, created) = migrations::connect_or_create(url).map_err(|e| reporter.error(&e)).ok()?;
+    if created {
+        reporter.info(&format!("created the database {}, which did not exist", migrations::redact(url)));
+    }
     let applied = migrations::applied(&mut client).map_err(|e| reporter.error(&e)).ok()?;
     if !applied.is_empty() {
         reporter.error(&format!(
             "the database at {} is managed by migrations ({} applied), so `pgc schema dev` leaves it alone. \
-             Use a database of its own for development, such as one created with `createdb app_dev`.",
+             Use a database of its own for development, such as app_dev: `pgc schema dev` creates it.",
             migrations::redact(url),
             applied.len()
         ));
@@ -853,6 +905,7 @@ pub fn dev(config: &Config, options: &DevOptions, reporter: &mut Reporter) -> Op
         reporter.info("nothing was changed (--dry-run)");
         return Some(sql);
     }
+    check_roles(&mut client, &changes.statements, reporter)?;
     if !changes.warnings.is_empty() && !options.force {
         reporter
             .error("stopped: this loses data, as the warnings above say. Run again with --force to go on.");

@@ -76,7 +76,9 @@ pub fn fmt(
 ) -> Option<String> {
     if is_stdin(paths) {
         let source = input::read(Path::new("-")).map_err(|e| reporter.io_error(&e)).ok()?;
-        return formatted(&source, options, reporter);
+        let out = formatted(&source, options, reporter)?;
+        reporter.set("formatted", &out);
+        return Some(out);
     }
     let sources = sources(config, paths, reporter)?;
     let mut changed = Vec::new();
@@ -85,8 +87,10 @@ pub fn fmt(
         if out == source.text {
             continue;
         }
-        if !check && let Err(e) = std::fs::write(&source.name, &out) {
-            reporter.error(&format!("{}: {e}", source.name));
+        if check {
+            reporter.in_file("error", &source.name, "not formatted: `pgc fmt` reformats it");
+        } else if let Err(e) = std::fs::write(&source.name, &out) {
+            reporter.in_file("error", &source.name, &e.to_string());
             continue;
         }
         changed.push(source.name.clone());
@@ -102,6 +106,11 @@ pub fn fmt(
         reporter.info(&format!("{} already formatted", files(sources.len())));
     } else {
         reporter.info(&format!("reformatted {} of {}", files(changed.len()), sources.len()));
+    }
+    reporter.set(if check { "unformatted" } else { "reformatted" }, &changed);
+    // The files it changed; --check lists them as errors instead.
+    if check || reporter.is_json() {
+        return Some(String::new());
     }
     Some(changed.iter().map(|name| format!("{name}\n")).collect())
 }

@@ -117,10 +117,10 @@ run on a database that has drifted.
 
 `pgc schema dev` makes a database match the schema files directly, with no migration file: edit
 `db/schema.sql`, run `pgc schema dev`, try the change, and generate the migration once it is right.
-It refuses a database that has run migrations, so point it at one of its own:
+It refuses a database that has run migrations, so point it at one of its own, which it creates if
+it does not exist:
 
 ```sh
-createdb app_dev
 pgc schema dev --db postgres:///app_dev            # or --dry-run to see the SQL
 ```
 
@@ -201,11 +201,13 @@ Silence a finding with `-- noqa` or `-- noqa: rule` on its line, or a rule with 
 ## CI, hooks and agents
 
 `pgc check` runs `schema check`, `query check`, `lint` and `fmt --check`, all of them whatever fails,
-and exits with 1 if any failed. It needs no database.
+and exits with 1 if any failed. It needs no database. Where `pgc query go` or `py` wrote code, it
+also checks that the code is up to date (`query go --check`): a query file that changed or is gone
+without the code being generated again fails it.
 
 `--format json` prints one JSON object instead of text: `ok`, the result, and every error and
 warning with its file, line and column. `pgc check`, `schema diff`, `gen`, `check`, `status` and
-`drift`, `query check` and `lint` take it.
+`drift`, `query check`, `lint` and `fmt` take it.
 
 `pgc completions bash|zsh|fish` prints a completion script for the shell.
 
@@ -219,8 +221,13 @@ passwords out of the file.
 ## Limits
 
 pgc models what schemas usually hold: tables, columns, constraints, indexes, views, materialized views,
-sequences, types, domains, functions, triggers, policies, comments, schemas and partitions. Statements
+sequences, types, domains, functions, triggers, policies, privileges (`grant` and `revoke`), comments,
+schemas and partitions. Statements
 it does not model are listed (`-v`) and ignored, not guessed at. Some changes are left for you to write,
 with a warning that says so: for example, removing values from an enum.
+
+Roles and databases belong to the server, not to the schema: pgc uses roles by name, in grants and
+policies, and `apply` stops if one does not exist, with the SQL to create it. Owners and `alter
+default privileges` are not modelled: grant on each object in the schema file instead.
 
 See [AGENTS.md](AGENTS.md) for how pgc is built, and the roadmap.

@@ -21,7 +21,10 @@ impl Catalog {
     pub fn to_statements(&self) -> Vec<Statement> {
         let mut renderer = Renderer::default();
         renderer.add(self, &|_| true);
-        renderer.finish()
+        let mut statements = renderer.finish();
+        let granted = super::privileges::changes(&self.with_default_privileges(), self);
+        statements.extend(granted.into_iter().map(|kind| Statement { kind, span: Default::default() }));
+        statements
     }
 
     /// The schema as SQL, one statement per line or block.

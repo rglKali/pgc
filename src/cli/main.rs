@@ -301,7 +301,7 @@ Examples:
         /// Files or directories to format, or - to format standard input to standard output
         /// [default: the schema and query directories]
         paths: Vec<PathBuf>,
-        /// Change nothing; list the files that would change, and fail if there are any.
+        /// Change nothing; report the files that would change, and fail if there are any.
         #[arg(long)]
         check: bool,
         /// The line length to keep within [default: 88, or [format] width in pgc.toml]
@@ -310,6 +310,8 @@ Examples:
         /// The case of keywords [default: lower, or [format] keywords in pgc.toml]
         #[arg(long, value_enum, value_name = "CASE")]
         keywords: Option<KeywordCase>,
+        #[command(flatten)]
+        output: Output,
     },
 
     /// Find likely mistakes and bad practices in SQL files
@@ -372,6 +374,8 @@ hooks and agents:
 
   pgc schema check    the migrations make exactly the schema files
   pgc query check     every query is valid against the schema
+  pgc query go/py     the generated code is up to date, if there is any:
+    --check           pgc.go or pgc.py in the out directory
   pgc lint            no findings in the schema and query files
   pgc fmt --check     the schema and query files are formatted
 
@@ -476,7 +480,11 @@ warnings, dealt with them, and deleted that line; `pgc schema check` fails
 on it too.
 
 The database records what it has run in the table pgc.migrations. apply
-refuses to run if a migration it has run was edited or removed since.")]
+refuses to run if a migration it has run was edited or removed since.
+
+Roles belong to the server, not to the schema, so pgc never creates them. If
+the migrations grant to a role, or name one in a policy, that the server does
+not have, apply stops before running anything and says how to create it.")]
     Apply {
         #[command(flatten)]
         schema_setting: SchemaSetting,
@@ -550,8 +558,8 @@ can show as changes. Once you have checked them, --accept records the
 database as it is.
 
 The live schema is read with pg_dump --schema-only, from PostgreSQL's client
-tools; set PGC_PG_DUMP to use another pg_dump. Owners and privileges are not
-compared.")]
+tools; set PGC_PG_DUMP to use another pg_dump. Privileges are compared;
+owners are not.")]
     Drift {
         #[command(flatten)]
         migrations_setting: MigrationsSetting,
@@ -575,8 +583,10 @@ migration is written; for trying out schema changes before generating one.
 
 Refuses a database that has run migrations (one with pgc.migrations records),
 so it cannot touch an environment that migrations manage: use a database of
-its own, such as `createdb app_dev`. Changes that lose data, such as dropping a
-column, stop it unless --force is given.
+its own, such as app_dev. pgc creates it if it does not exist, from the
+server's postgres database, as createdb would. Changes that lose data, such
+as dropping a column, stop it unless --force is given. Like apply, it stops
+if the schema grants to roles that the server does not have.
 
 The live schema is read with pg_dump --schema-only, as in `pgc schema drift`.")]
     Dev {
@@ -749,9 +759,12 @@ which have a NULL of their own.")]
         /// The directory of the package to write [default: db]
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
-        /// The Go package name [default: the out directory's name]
+        /// The Go package name [default: the package of pgc.go, or the out directory's name]
         #[arg(long, value_name = "NAME")]
         package: Option<String>,
+        /// Write nothing: fail if the files are not as this would write them, for CI.
+        #[arg(long)]
+        check: bool,
     },
 
     /// Write Python for asyncpg
@@ -775,7 +788,8 @@ which would run each call on another connection, outside the transaction:
   async with pool.acquire() as conn, conn.transaction():
       user = await users.get_user(conn, email=email)
       await users.rename(conn, name=name, id=user.id)
- Types: integers are int, numeric is decimal.Decimal, timestamps are
+
+Types: integers are int, numeric is decimal.Decimal, timestamps are
 datetime.datetime, uuid is uuid.UUID, json and jsonb are str (asyncpg's
 default), arrays are lists. Values that can be NULL are `T | None`.
 
@@ -789,6 +803,9 @@ install asyncpg-stubs next to asyncpg.")]
         /// The directory of the package to write [default: db]
         #[arg(long, value_name = "DIR")]
         out: Option<PathBuf>,
+        /// Write nothing: fail if the files are not as this would write them, for CI.
+        #[arg(long)]
+        check: bool,
     },
 }
 
@@ -822,6 +839,7 @@ fn main() -> ExitCode {
     let format = match &cli.command {
         Command::Lint { output, .. }
         | Command::Check { output, .. }
+        | Command::Fmt { output, .. }
         | Command::Schema(
             SchemaCommand::Diff { output, .. }
             | SchemaCommand::Gen { output, .. }
@@ -901,10 +919,12 @@ fn main() -> ExitCode {
                         query::new(&config, &name, kind, file, &mut reporter)
                     }
                     QueryCommand::Check { .. } => query::check(&config, verbose, &mut reporter),
-                    QueryCommand::Go { out, package, .. } => {
-                        query::go(&config, out, package, verbose, &mut reporter)
+                    QueryCommand::Go { out, package, check, .. } => {
+                        query::go(&config, out, package, check, verbose, &mut reporter)
                     }
-                    QueryCommand::Py { out, .. } => query::py(&config, out, verbose, &mut reporter),
+                    QueryCommand::Py { out, check, .. } => {
+                        query::py(&config, out, check, verbose, &mut reporter)
+                    }
                 },
                 Command::Fmt { paths, check, width, keywords, .. } => {
                     let mut options = config.format.clone();
@@ -940,8 +960,14 @@ fn main() -> ExitCode {
 /// `pgc check`: each offline check, all of them whatever fails.
 fn check_all(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<String> {
     let has_queries = std::fs::read_dir(&config.queries).is_ok_and(|mut entries| entries.next().is_some());
-    let steps: [(&str, bool); 4] =
-        [("schema", config.schema.exists()), ("queries", has_queries), ("lint", true), ("format", true)];
+    let code = query::generated_go(config) || query::generated_py(config);
+    let steps: [(&str, bool); 5] = [
+        ("schema", config.schema.exists()),
+        ("queries", has_queries),
+        ("code", code),
+        ("lint", true),
+        ("format", true),
+    ];
     let mut results = serde_json::Map::new();
     let mut failed_steps = Vec::new();
     for (step, present) in steps {
@@ -963,15 +989,29 @@ fn check_all(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<
             "queries" => {
                 query::check(config, verbose, reporter);
             }
+            "code" => {
+                // A query with errors is reported once, by the step before.
+                if results.get("queries") == Some(&false.into()) {
+                    results.insert(step.into(), serde_json::Value::Null);
+                    reporter.restore_failed(before);
+                    continue;
+                }
+                // Each language on its own, so that one failing does not hide the other.
+                let mut failed = false;
+                if query::generated_go(config) {
+                    query::go(config, None, None, true, verbose, reporter);
+                    failed |= reporter.take_failed();
+                }
+                if query::generated_py(config) {
+                    query::py(config, None, true, verbose, reporter);
+                }
+                reporter.restore_failed(failed);
+            }
             "lint" => {
                 tidy::lint(config, &[], false, &[], reporter);
             }
             _ => {
-                if let Some(changed) = tidy::fmt(config, &[], true, &config.format, reporter)
-                    && !changed.is_empty()
-                {
-                    reporter.info(&format!("  {}", changed.trim_end().replace('\n', "\n  ")));
-                }
+                tidy::fmt(config, &[], true, &config.format, reporter);
             }
         }
         let failed = reporter.take_failed();

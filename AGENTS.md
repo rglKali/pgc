@@ -98,17 +98,24 @@ schema/live.rs`). Drift compares two dumps (the one recorded in `pgc.snapshots` 
 files with that while the dump is unchanged. `PG_CHECK_FALLBACK=1 scripts/pg-check` shows how far the
 comparison without a record (dump against the replayed migrations) is from exact.
 
-### Next
+### Privileges, roles and databases
 
-- **Grants**: `grant` and `revoke` are parsed but ignored, while policies are modelled. Model the
-  privileges on schemas, tables, columns, sequences, functions and types, `PUBLIC` and `with grant
-  option`, and diff them. Then drift compares privileges too (drop `--no-privileges` from the
-  pg_dump call). `alter default privileges` and owners stay out.
-- **Roles** stay out of scope: they belong to the server, carry passwords, differ per environment,
-  and infrastructure tooling owns them. pgc uses them by name, and `apply` checks that the roles
-  its grants name exist, with an error that says to create them.
+Done: **privileges** (`src/schema/privileges.rs`). Each object keeps its own list of what roles
+other than its owner may do with it, as `grant` and `revoke` leave it, `PUBLIC` and `with grant
+option` included; the defaults (`execute` on functions, `usage` on types and on the `public`
+schema) are in it from the start. The diff compares privileges after applying the structural
+changes, so an object that is dropped and made again is compared from its defaults. Drift
+compares them too.
+
+Out of scope, by choice:
+- **Roles** belong to the server, carry passwords, differ per environment, and infrastructure
+  tooling owns them. pgc uses them by name, and `apply` and `dev` stop when the roles the grants
+  and policies name do not exist, with the SQL to create them.
 - **Databases** are not modelled either, but `pgc schema dev` creates its database if it is
   missing (dev databases are disposable). `apply` never creates one.
+- **Owners** and `alter default privileges`: who owns objects depends on who runs the migrations,
+  and default privileges are about objects not made yet. Grants on each object say the same, in
+  the schema file.
 
 ### From an outside DX review (pgc 0.1.0)
 
@@ -116,6 +123,12 @@ Done: the codegen bugs (`?column?`, `int | None | None`, `:one` queries that alw
 the `-- pgc:review` gate, `apply --no-generate` and `CI`, settings flags only where they are used,
 `status` with edited migrations, `--format json`, `pgc check`, the `foreign-key-type` rule, the
 placeholder doc warning, `apply --dry-run --sql`, completions and "did you mean".
+
+From the review of 0.2.0, done: `pgc check` finds generated code that is out of date or stale
+(`query go --check`, `query py --check`); `apply` checks drift and roles before it writes a
+migration; drift's SQL has no `set search_path` from pg_dump; one bad query no longer hides the
+errors of the others in its file; messages about a whole file carry it as a JSON field, and `fmt`
+takes `--format json`.
 
 Not taken:
 - a `:onerequired` return kind: inferring the queries that always return a row covers it;
@@ -153,3 +166,5 @@ Not taken:
   `with no data` that pg_dump writes on every materialized view, collations, extension types and
   comments. `--accept` records the database as it is.
 - Removing or reordering enum values needs a new type, which pgc leaves to the user, with a warning.
+- Privileges on the columns of views are not modelled: grant on the whole view. A migration that
+  makes an object again restores its grants; one written by hand must do the same.

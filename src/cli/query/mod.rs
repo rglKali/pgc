@@ -38,9 +38,10 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
         input::read_paths(std::slice::from_ref(&config.queries)).map_err(|e| reporter.io_error(&e)).ok()?;
     let mut queries: Vec<Query> = Vec::new();
     for (index, source) in sources.iter().enumerate() {
-        match source::queries(index, source) {
-            Ok(found) => queries.extend(found),
-            Err(error) => reporter.error_at(source, &error.message, error.span),
+        let (found, errors) = source::queries(index, source);
+        queries.extend(found);
+        for error in errors {
+            reporter.error_at(source, &error.message, error.span);
         }
     }
     for (i, query) in queries.iter().enumerate() {
@@ -51,10 +52,8 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
             reporter.error_at(&sources[query.file], &message, query.name_span);
         }
     }
-    if reporter.failed() {
-        return None;
-    }
-    if queries.is_empty() {
+    // The queries that are right are still analysed, for their errors.
+    if queries.is_empty() && !reporter.failed() {
         reporter.error(&format!("no queries in {}; `pgc query new` writes one", config.queries.display()));
         return None;
     }
@@ -238,12 +237,16 @@ fn by_file<'a>(config: &Config, analysed: &'a Analysed) -> Vec<QueryFile<'a>> {
 /// Writes generated files to `dir`, and removes those that pgc wrote there
 /// before and that no query file makes any more. Refuses to overwrite a file
 /// that pgc did not write.
+/// Writes the generated files and removes those no query file makes any
+/// more; with `check`, only reports the files that are not as they would be
+/// written. Never touches a file that pgc did not write.
 fn write_all(
     dir: &Path,
     files: &[(String, String)],
     mark: &str,
     extension: &str,
     recursive: bool,
+    check: bool,
     reporter: &mut Reporter,
 ) -> Option<String> {
     let paths: Vec<PathBuf> = files.iter().map(|(name, _)| dir.join(name)).collect();
@@ -259,6 +262,25 @@ fn write_all(
     if reporter.failed() {
         return None;
     }
+    let mut found = Vec::new();
+    find_generated(dir, mark, extension, recursive, &mut found);
+    let stale: Vec<PathBuf> = found.into_iter().filter(|p| !paths.contains(p)).collect();
+    if check {
+        let command = if extension == "go" { "pgc query go" } else { "pgc query py" };
+        for (path, (_, text)) in paths.iter().zip(files) {
+            let problem = match std::fs::read_to_string(path) {
+                Ok(existing) if existing == *text => continue,
+                Ok(_) => "out of date with the query files",
+                Err(_) => "missing",
+            };
+            reporter.in_file("error", &path.display().to_string(), &format!("{problem}: run `{command}`"));
+        }
+        for path in &stale {
+            let message = format!("stale, as its query file is gone: run `{command}`, which removes it");
+            reporter.in_file("error", &path.display().to_string(), &message);
+        }
+        return Some(String::new());
+    }
     let mut out = String::new();
     for (path, (_, text)) in paths.iter().zip(files) {
         if let Some(parent) = path.parent() {
@@ -269,9 +291,7 @@ fn write_all(
         std::fs::write(path, text).map_err(|e| reporter.error(&format!("{}: {e}", path.display()))).ok()?;
         out.push_str(&format!("{}\n", path.display()));
     }
-    let mut found = Vec::new();
-    find_generated(dir, mark, extension, recursive, &mut found);
-    for path in found.into_iter().filter(|p| !paths.contains(p)) {
+    for path in stale {
         match std::fs::remove_file(&path) {
             Ok(()) => {
                 reporter.info(&format!("removed {}, as no query file makes it any more", path.display()))
@@ -296,6 +316,22 @@ fn find_generated(dir: &Path, mark: &str, extension: &str, recursive: bool, out:
             out.push(path);
         }
     }
+}
+
+fn up_to_date(dir: &Path, files: usize, reporter: &mut Reporter) {
+    if !reporter.failed() {
+        reporter.info(&format!("{files} generated file{} in {} up to date", plural(files), dir.display()));
+    }
+}
+
+/// Whether `dir` holds code that `pgc query go` or `py` generated, which
+/// `pgc check` then checks.
+pub fn generated_go(config: &Config) -> bool {
+    ours(&config.go_out.join("pgc.go"), GO_MARK)
+}
+
+pub fn generated_py(config: &Config) -> bool {
+    ours(&config.py_out.join("pgc.py"), PY_MARK)
 }
 
 /// Writes a file, and says where.
@@ -338,12 +374,18 @@ pub fn go(
     config: &Config,
     out: Option<PathBuf>,
     package: Option<String>,
+    check: bool,
     verbose: bool,
     reporter: &mut Reporter,
 ) -> Option<String> {
     let analysed = analyse(config, verbose, reporter)?;
     let dir = out.unwrap_or_else(|| config.go_out.clone());
-    let package = match package.or_else(|| config.go_package.clone()) {
+    // The package pgc.go has, unless one is given: as it was generated.
+    let existing = std::fs::read_to_string(dir.join("pgc.go"))
+        .ok()
+        .filter(|text| text.starts_with(GO_MARK))
+        .and_then(|text| text.lines().find_map(|l| l.strip_prefix("package ").map(|p| p.trim().to_string())));
+    let package = match package.or_else(|| config.go_package.clone()).or(existing) {
         Some(package) if names::go_package(&package) => package,
         Some(package) => {
             reporter
@@ -377,7 +419,11 @@ pub fn go(
         return None;
     }
     let generated = generated(&analysed, reporter, || go::generate(&package, &files))?;
-    let written = write_all(&dir, &generated, GO_MARK, "go", false, reporter)?;
+    let written = write_all(&dir, &generated, GO_MARK, "go", false, check, reporter)?;
+    if check {
+        up_to_date(&dir, generated.len(), reporter);
+        return Some(written);
+    }
     reporter.info(&format!(
         "wrote {} queries to {} files in {} (package {package})",
         analysed.queries.len(),
@@ -387,7 +433,13 @@ pub fn go(
     Some(written)
 }
 
-pub fn py(config: &Config, out: Option<PathBuf>, verbose: bool, reporter: &mut Reporter) -> Option<String> {
+pub fn py(
+    config: &Config,
+    out: Option<PathBuf>,
+    check: bool,
+    verbose: bool,
+    reporter: &mut Reporter,
+) -> Option<String> {
     let analysed = analyse(config, verbose, reporter)?;
     let dir = out.unwrap_or_else(|| config.py_out.clone());
     let mut files: Vec<py::File> = Vec::new();
@@ -410,7 +462,11 @@ pub fn py(config: &Config, out: Option<PathBuf>, verbose: bool, reporter: &mut R
         return None;
     }
     let generated = generated(&analysed, reporter, || py::generate(&files))?;
-    let written = write_all(&dir, &generated, PY_MARK, "py", true, reporter)?;
+    let written = write_all(&dir, &generated, PY_MARK, "py", true, check, reporter)?;
+    if check {
+        up_to_date(&dir, generated.len(), reporter);
+        return Some(written);
+    }
     reporter.info(&format!(
         "wrote {} queries to {} files in {}",
         analysed.queries.len(),

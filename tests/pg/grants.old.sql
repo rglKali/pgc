@@ -1,0 +1,12 @@
+create schema s;
+create table s.t (id bigint generated always as identity primary key, a text, secret text);
+create view s.v as select id, a from s.t;
+create sequence s.q;
+create function s.f(x int) returns int language sql as 'select x';
+create type s.mood as enum ('a');
+create table s.gone (id int);
+grant select on s.gone to ro;
+grant usage on schema s to ro;
+grant select on s.v to ro;
+grant all on s.t to app;
+grant select, update (a) on s.t to ro with grant option;

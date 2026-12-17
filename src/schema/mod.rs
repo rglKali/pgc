@@ -23,11 +23,13 @@ mod casts;
 mod diff;
 pub(crate) mod expr;
 mod names;
+pub mod privileges;
 mod render;
 
 use std::collections::BTreeMap;
 
 pub use diff::Migration;
+pub use privileges::{Acl, Privilege};
 use std::fmt;
 
 use crate::ast::{
@@ -90,6 +92,8 @@ pub struct Schema {
     pub types: BTreeMap<String, UserType>,
     /// Keyed by signature, such as `add(integer, integer)`.
     pub functions: BTreeMap<String, Function>,
+    /// What roles other than the owner may do with it.
+    pub acl: Acl,
     order: Order,
 }
 
@@ -130,6 +134,8 @@ pub struct Table {
     /// expressions and queries are resolved with it.
     pub search_path: Vec<String>,
     pub comment: Option<String>,
+    /// What roles other than the owner may do with it.
+    pub acl: Acl,
     order: Order,
 }
 
@@ -162,6 +168,8 @@ pub struct Column {
     pub statistics: Option<i64>,
     pub parameters: Vec<Parameter>,
     pub comment: Option<String>,
+    /// What roles other than the owner may do with the column alone.
+    pub acl: Acl,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -171,6 +179,8 @@ pub struct Identity {
     /// The sequence behind the column.
     pub sequence: QualifiedName,
     pub options: SequenceOptions,
+    /// What roles other than the owner may do with the sequence.
+    pub acl: Acl,
 }
 
 #[derive(Debug, Clone, PartialEq)]
@@ -215,6 +225,8 @@ pub struct View {
     /// expressions and queries are resolved with it.
     pub search_path: Vec<String>,
     pub comment: Option<String>,
+    /// What roles other than the owner may do with it.
+    pub acl: Acl,
     order: Order,
 }
 
@@ -225,6 +237,8 @@ pub struct Sequence {
     /// The column that owns the sequence, as with `serial`.
     pub owned_by: Option<(QualifiedName, String)>,
     pub comment: Option<String>,
+    /// What roles other than the owner may do with it.
+    pub acl: Acl,
     order: Order,
 }
 
@@ -250,6 +264,8 @@ pub struct UserType {
     /// expressions and queries are resolved with it.
     pub search_path: Vec<String>,
     pub comment: Option<String>,
+    /// What roles other than the owner may do with it.
+    pub acl: Acl,
     order: Order,
 }
 
@@ -292,6 +308,8 @@ pub struct Function {
     /// expressions and queries are resolved with it.
     pub search_path: Vec<String>,
     pub comment: Option<String>,
+    /// What roles other than the owner may do with it.
+    pub acl: Acl,
     order: Order,
 }
 
@@ -388,6 +406,7 @@ impl Catalog {
 
     fn new_schema(&mut self, name: String) -> Schema {
         Schema {
+            acl: if name == "public" { privileges::public_schema_acl() } else { Acl::new() },
             name,
             comment: None,
             tables: BTreeMap::new(),

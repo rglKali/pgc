@@ -26,7 +26,9 @@ trap '"$PG_BIN/pg_ctl" -D "$TMP/data" -m immediate stop >/dev/null 2>&1; rm -rf 
 mkdir "$TMP/sock"
 "$PG_BIN/pg_ctl" -D "$TMP/data" -o "-k $TMP/sock -c listen_addresses=''" -l "$TMP/log" -w start >/dev/null || exit 2
 psql() { "$PG_BIN/psql" -X -q -v ON_ERROR_STOP=1 -h "$TMP/sock" -U pgc "$@"; }
-dump() { "$PG_BIN/pg_dump" -h "$TMP/sock" -U pgc -s -O -x --exclude-schema=pgc "$1" | python3 "$ROOT/scripts/dumpnorm.py"; }
+# The roles that the schemas in tests/pg grant to: roles belong to the server.
+psql -d postgres -c "create role app" -c "create role ro"
+dump() { "$PG_BIN/pg_dump" -h "$TMP/sock" -U pgc -s -O --exclude-schema=pgc "$1" | python3 "$ROOT/scripts/dumpnorm.py"; }
 
 # check NAME FROM.sql TO.sql
 check() {

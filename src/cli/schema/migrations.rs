@@ -204,6 +204,68 @@ pub fn connect(url: &str) -> Result<Client, String> {
     Client::connect(url, NoTls).map_err(|e| format!("cannot connect to {}: {}", redact(url), error_text(&e)))
 }
 
+/// Connects to the database, and creates it first if it does not exist:
+/// for development databases, which are disposable. Says whether it created it.
+pub fn connect_or_create(url: &str) -> Result<(Client, bool), String> {
+    let failed = |e: &postgres::Error| format!("cannot connect to {}: {}", redact(url), error_text(e));
+    let error = match Client::connect(url, NoTls) {
+        Ok(client) => return Ok((client, false)),
+        Err(error) => error,
+    };
+    if error.code() != Some(&postgres::error::SqlState::INVALID_CATALOG_NAME) {
+        return Err(failed(&error));
+    }
+    let mut config: postgres::Config = url.parse().map_err(|_| failed(&error))?;
+    let Some(name) = config.get_dbname().map(str::to_string) else { return Err(failed(&error)) };
+    // Created from the server's own database, as createdb does.
+    let mut server = config.dbname("postgres").connect(NoTls).map_err(|e| failed(&e))?;
+    let quoted = format!("\"{}\"", name.replace('"', "\"\""));
+    server.batch_execute(&format!("create database {quoted}")).map_err(|e| {
+        format!("{} does not exist, and pgc could not create it: {}", redact(url), error_text(&e))
+    })?;
+    Client::connect(url, NoTls).map(|client| (client, true)).map_err(|e| failed(&e))
+}
+
+/// The roles that statements grant to, revoke from, or name in policies.
+pub fn named_roles(statements: &[pgc::ast::Statement]) -> std::collections::BTreeSet<String> {
+    use pgc::ast::{Role, StatementKind};
+    let roles: Vec<&Role> = statements
+        .iter()
+        .flat_map(|statement| match &statement.kind {
+            StatementKind::Grant(grant) if grant.target.is_some() => grant.grantees.iter().collect(),
+            StatementKind::Revoke(revoke) if revoke.target.is_some() => revoke.grantees.iter().collect(),
+            StatementKind::CreatePolicy(policy) => policy.roles.iter().collect(),
+            StatementKind::AlterPolicy(policy) => policy.roles.iter().collect(),
+            _ => vec![],
+        })
+        .collect();
+    roles
+        .into_iter()
+        .filter_map(|role| match role {
+            Role::Name(name) => Some(name.name.clone()),
+            _ => None,
+        })
+        .collect()
+}
+
+/// Those of the roles that the server does not have.
+pub fn missing_roles(
+    client: &mut Client,
+    roles: &std::collections::BTreeSet<String>,
+) -> Result<Vec<String>, String> {
+    if roles.is_empty() {
+        return Ok(vec![]);
+    }
+    let wanted: Vec<&str> = roles.iter().map(String::as_str).collect();
+    let rows = client
+        .query(
+            "select name from unnest($1::text[]) name where name not in (select rolname from pg_roles)",
+            &[&wanted],
+        )
+        .map_err(|e| format!("cannot read the server's roles: {}", error_text(&e)))?;
+    Ok(rows.iter().map(|row| row.get(0)).collect())
+}
+
 /// A database error with what PostgreSQL said in full.
 pub fn error_text(error: &postgres::Error) -> String {
     match error.as_db_error() {

@@ -4,6 +4,7 @@ use std::collections::BTreeMap;
 
 use super::builtin_types::BUILTIN_TYPES;
 use super::names::{choose_name, ident, join_columns, object_name, truncate};
+use super::privileges::{self, AclKind};
 use super::*;
 use crate::ast::{
     AlterColumnAction, AlterDomainAction, AlterObjectAction, AlterTableAction, AlterTypeAction,
@@ -13,6 +14,7 @@ use crate::ast::{
     IndexElement, Literal, NullsOrder, ObjectKind, ObjectRef, ParamMode, Role, SelectItem, SequenceOption,
     SetExpr, SortDirection, Statement, StatementKind, TableConstraint, TableElement, TypeDefinition,
 };
+use crate::ast::{GrantTarget, Privileges};
 
 type R<T> = Result<T, SchemaError>;
 
@@ -102,6 +104,19 @@ struct Pending {
     name: Option<Ident>,
     kind: TableConstraintKind,
     attributes: ConstraintAttributes,
+}
+
+/// An object that has privileges, found by `GRANT` or `REVOKE`.
+enum Slot {
+    Schema(String),
+    Table(QualifiedName),
+    View(QualifiedName),
+    Sequence(QualifiedName),
+    /// The sequence of an identity column: the table and the column.
+    Identity(QualifiedName, String),
+    /// The schema and the signature.
+    Function(String, String),
+    Type(QualifiedName),
 }
 
 /// Changes to other objects that follow from an `ALTER TABLE`.
@@ -261,8 +276,12 @@ impl Applier<'_> {
             StatementKind::CreateTableAs(_) => {
                 self.err("CREATE TABLE AS is not supported by the schema model: it would need type inference")
             }
-            StatementKind::Grant(_) | StatementKind::Revoke(_) | StatementKind::AlterDefaultPrivileges(_) => {
-                self.ignore("privileges are not part of the schema model");
+            StatementKind::Grant(grant) => self.grant(grant),
+            StatementKind::Revoke(revoke) => self.revoke(revoke),
+            StatementKind::AlterDefaultPrivileges(_) => {
+                self.ignore(
+                    "default privileges are not part of the schema model: grant on each object instead",
+                );
                 Ok(())
             }
             StatementKind::Set(set) => {
@@ -386,6 +405,7 @@ impl Applier<'_> {
         }
         let mut table = Table {
             name: name.clone(),
+            acl: Acl::new(),
             persistence: create.persistence,
             of_type: None,
             columns: vec![],
@@ -531,7 +551,7 @@ impl Applier<'_> {
                 && let Some(identity) = &column.identity
             {
                 let sequence = self.identity_sequence_name(table, &column.name, &[]);
-                copy.identity = Some(super::Identity { sequence, ..identity.clone() });
+                copy.identity = Some(super::Identity { sequence, acl: Acl::new(), ..identity.clone() });
             }
             if has(Storage) {
                 copy.storage = column.storage.clone();
@@ -649,7 +669,7 @@ impl Applier<'_> {
                     let sequence = self.identity_sequence_name(table, &name, options);
                     let options = self.identity_options(table, &int_type, options)?;
                     let column = &mut table.columns[index];
-                    column.identity = Some(Identity { always: *always, sequence, options });
+                    column.identity = Some(Identity { always: *always, sequence, options, acl: Acl::new() });
                     column.not_null = true;
                     continue;
                 }
@@ -726,6 +746,7 @@ impl Applier<'_> {
         column.not_null = true;
         let created = Sequence {
             name: sequence.clone(),
+            acl: Acl::new(),
             options: SequenceOptions::defaults(int_type, 1),
             owned_by: Some((table.name.clone(), column.name.clone())),
             comment: None,
@@ -996,6 +1017,8 @@ impl Applier<'_> {
             with_data: true,
             comment: existing.as_ref().and_then(|v| v.comment.clone()),
             triggers: existing.as_ref().map(|v| v.triggers.clone()).unwrap_or_default(),
+            // CREATE OR REPLACE keeps what was granted on the view.
+            acl: existing.as_ref().map(|v| v.acl.clone()).unwrap_or_default(),
             search_path: self.path(),
             order,
         };
@@ -1056,6 +1079,7 @@ impl Applier<'_> {
             return self.err_at(span_of(&create.name), format!("relation {name} already exists"));
         }
         let view = View {
+            acl: Acl::new(),
             name: name.clone(),
             materialized: true,
             columns: create.columns.iter().map(|c| truncate(&c.name)).collect(),
@@ -1089,7 +1113,14 @@ impl Applier<'_> {
         let mut options = self.sequence_options(None, "int8", &create.options)?;
         options.unlogged |= create.persistence == Persistence::Unlogged;
         let owned_by = self.sequence_owner(&create.options, None)?;
-        let sequence = Sequence { name: name.clone(), options, owned_by, comment: None, order: self.order() };
+        let sequence = Sequence {
+            name: name.clone(),
+            options,
+            owned_by,
+            comment: None,
+            acl: Acl::new(),
+            order: self.order(),
+        };
         self.catalog.schema_mut(&name.schema).sequences.insert(name.name, sequence);
         Ok(())
     }
@@ -1297,7 +1328,9 @@ impl Applier<'_> {
             TypeDefinition::Base(parameters) => TypeKind::Base(parameters.clone()),
             TypeDefinition::Shell => TypeKind::Shell,
         };
-        let created = UserType { name: name.clone(), kind, search_path: self.path(), comment: None, order };
+        let acl = privileges::default_acl(AclKind::Type);
+        let created =
+            UserType { name: name.clone(), kind, search_path: self.path(), comment: None, acl, order };
         self.catalog.schema_mut(&name.schema).types.insert(name.name, created);
         Ok(())
     }
@@ -1318,6 +1351,7 @@ impl Applier<'_> {
             self.domain_constraint(&name, &mut domain, constraint)?;
         }
         let created = UserType {
+            acl: privileges::default_acl(AclKind::Type),
             name: name.clone(),
             kind: TypeKind::Domain(Box::new(domain)),
             search_path: self.path(),
@@ -1382,15 +1416,19 @@ impl Applier<'_> {
         };
         let signature = signature(&name.name, &definition.params);
         let existing = self.catalog.schemas[&name.schema].functions.get(&signature);
-        let (order, comment) = match existing {
-            Some(function) if create.or_replace => (function.order, function.comment.clone()),
+        let (order, comment, acl) = match existing {
+            // CREATE OR REPLACE keeps what was granted on the function.
+            Some(function) if create.or_replace => {
+                (function.order, function.comment.clone(), function.acl.clone())
+            }
             Some(_) => {
                 return self.err_at(span_of(&create.name), format!("function {signature} already exists"));
             }
-            None => (self.order(), None),
+            None => (self.order(), None, privileges::default_acl(AclKind::Function)),
         };
         let search_path = self.path();
         let function = Function {
+            acl,
             name: name.clone(),
             signature: signature.clone(),
             definition,
@@ -2126,7 +2164,7 @@ impl Applier<'_> {
                 let sequence = self.identity_sequence_name(table, &column_name, options);
                 let options = self.identity_options(table, &int_type, options)?;
                 let column = &mut table.columns[index];
-                column.identity = Some(Identity { always: *always, sequence, options });
+                column.identity = Some(Identity { always: *always, sequence, options, acl: Acl::new() });
                 column.not_null = true;
             }
             AlterColumnAction::SetIdentity { always, options } => {
@@ -2699,6 +2737,341 @@ impl Applier<'_> {
 
     // ------------------------------------------------------------------ drop
 
+    // ------------------------------------------------------------ privileges
+
+    fn grant(&mut self, grant: &ast::Grant) -> R<()> {
+        let Some(target) = &grant.target else {
+            self.ignore("role membership belongs to the server, not to the schema");
+            return Ok(());
+        };
+        if grant.granted_by.is_some() {
+            self.ignore("GRANTED BY: pgc does not keep who granted a privilege");
+        }
+        let roles = self.grantees(&grant.grantees)?;
+        for (kind, slot) in self.grant_objects(target)? {
+            let privileges = self.privileges(kind, &slot, &grant.privileges)?;
+            for role in &roles {
+                for (column, privilege) in &privileges {
+                    let acl = self.acl_mut(&slot, column.as_deref());
+                    let option = acl.entry(role.clone()).or_default().entry(*privilege).or_insert(false);
+                    *option |= grant.with_grant_option;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn revoke(&mut self, revoke: &ast::Revoke) -> R<()> {
+        let Some(target) = &revoke.target else {
+            self.ignore("role membership belongs to the server, not to the schema");
+            return Ok(());
+        };
+        let roles = self.grantees(&revoke.grantees)?;
+        for (kind, slot) in self.grant_objects(target)? {
+            let privileges = self.privileges(kind, &slot, &revoke.privileges)?;
+            // Revoking a privilege on a table revokes it on its columns too.
+            let columns: Vec<String> = match &slot {
+                Slot::Table(name) => self
+                    .catalog
+                    .table(&name.schema, &name.name)
+                    .expect("found before")
+                    .columns
+                    .iter()
+                    .map(|c| c.name.clone())
+                    .collect(),
+                _ => vec![],
+            };
+            for role in &roles {
+                for (column, privilege) in &privileges {
+                    let mut targets = vec![column.clone()];
+                    if column.is_none() {
+                        targets.extend(columns.iter().cloned().map(Some));
+                    }
+                    for column in targets {
+                        let acl = self.acl_mut(&slot, column.as_deref());
+                        let Some(held) = acl.get_mut(role) else { continue };
+                        if revoke.grant_option_for {
+                            if let Some(option) = held.get_mut(privilege) {
+                                *option = false;
+                            }
+                        } else {
+                            held.remove(privilege);
+                        }
+                        if held.is_empty() {
+                            acl.remove(role);
+                        }
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    /// The roles of `GRANT ... TO`, as an [`Acl`] keys them.
+    fn grantees(&self, roles: &[Role]) -> R<Vec<String>> {
+        roles
+            .iter()
+            .map(|role| match privileges::role_key(role) {
+                Some(key) => Ok(key),
+                None => self.err(format!(
+                    "{role} depends on who runs the statement, which pgc cannot know; name the role instead"
+                )),
+            })
+            .collect()
+    }
+
+    /// The objects a `GRANT` or `REVOKE` is about, with the kind of each.
+    fn grant_objects(&mut self, target: &GrantTarget) -> R<Vec<(AclKind, Slot)>> {
+        let mut out = Vec::new();
+        match target {
+            GrantTarget::Objects(objects) => {
+                for object in objects {
+                    match self.grant_object(object)? {
+                        Some(found) => out.push(found),
+                        None => return Ok(vec![]),
+                    }
+                }
+            }
+            GrantTarget::AllInSchema { kind, schemas } => {
+                for schema in schemas {
+                    let Some(found) = self.catalog.schemas.get(&schema.name) else {
+                        return self.err_at(schema.span, format!("schema {} does not exist", schema.name));
+                    };
+                    match kind {
+                        ObjectKind::Table => {
+                            out.extend(
+                                found.tables.values().map(|t| (AclKind::Table, Slot::Table(t.name.clone()))),
+                            );
+                            out.extend(
+                                found.views.values().map(|v| (AclKind::Table, Slot::View(v.name.clone()))),
+                            );
+                        }
+                        ObjectKind::Sequence => {
+                            out.extend(
+                                found
+                                    .sequences
+                                    .values()
+                                    .map(|s| (AclKind::Sequence, Slot::Sequence(s.name.clone()))),
+                            );
+                            for table in found.tables.values() {
+                                out.extend(table.columns.iter().filter(|c| c.identity.is_some()).map(|c| {
+                                    (AclKind::Sequence, Slot::Identity(table.name.clone(), c.name.clone()))
+                                }));
+                            }
+                        }
+                        _ => {
+                            let wanted = |procedure: bool| match kind {
+                                ObjectKind::Function => !procedure,
+                                ObjectKind::Procedure => procedure,
+                                _ => true,
+                            };
+                            out.extend(
+                                found.functions.iter().filter(|(_, f)| wanted(f.definition.procedure)).map(
+                                    |(key, _)| {
+                                        (AclKind::Function, Slot::Function(schema.name.clone(), key.clone()))
+                                    },
+                                ),
+                            );
+                        }
+                    }
+                }
+            }
+            GrantTarget::Future(_) => {
+                return self.err("ON TABLES and the like are for ALTER DEFAULT PRIVILEGES");
+            }
+        }
+        Ok(out)
+    }
+
+    /// The object of a `GRANT`, or `None` when its privileges are not part of
+    /// the schema model.
+    fn grant_object(&mut self, object: &ObjectRef) -> R<Option<(AclKind, Slot)>> {
+        let (kind, name) = match object {
+            ObjectRef::Routine { signature, .. } => {
+                let Some((schema, key)) = self.find_function(&signature.name, signature.params.as_deref())?
+                else {
+                    return self.err_at(
+                        span_of(&signature.name),
+                        format!("function {} does not exist", signature.name),
+                    );
+                };
+                return Ok(Some((AclKind::Function, Slot::Function(schema, key))));
+            }
+            ObjectRef::Named { kind, name } => (*kind, name),
+            _ => {
+                return self.err("privileges are granted on tables, sequences, functions, schemas and types");
+            }
+        };
+        let span = span_of(name);
+        let found = match kind {
+            ObjectKind::Table
+            | ObjectKind::View
+            | ObjectKind::MaterializedView
+            | ObjectKind::ForeignTable => {
+                if let Some(table) = self.find(name, |s| &s.tables) {
+                    (AclKind::Table, Slot::Table(table))
+                } else if let Some(view) = self.find(name, |s| &s.views) {
+                    (AclKind::Table, Slot::View(view))
+                } else if let Some(sequence) = self.find(name, |s| &s.sequences) {
+                    (AclKind::Sequence, Slot::Sequence(sequence))
+                } else if let Some((table, column)) = self.find_identity(name) {
+                    (AclKind::Sequence, Slot::Identity(table, column))
+                } else {
+                    return self.err_at(span, format!("relation {name} does not exist"));
+                }
+            }
+            ObjectKind::Sequence => match self.find(name, |s| &s.sequences) {
+                Some(sequence) => (AclKind::Sequence, Slot::Sequence(sequence)),
+                None => match self.find_identity(name) {
+                    Some((table, column)) => (AclKind::Sequence, Slot::Identity(table, column)),
+                    None => return self.err_at(span, format!("sequence {name} does not exist")),
+                },
+            },
+            ObjectKind::Type | ObjectKind::Domain => match self.find(name, |s| &s.types) {
+                Some(found) => (AclKind::Type, Slot::Type(found)),
+                None => return self.err_at(span, format!("type {name} does not exist")),
+            },
+            ObjectKind::Schema => {
+                if !self.catalog.schemas.contains_key(name.name()) {
+                    return self.err_at(span, format!("schema {name} does not exist"));
+                }
+                (AclKind::Schema, Slot::Schema(name.name().to_string()))
+            }
+            ObjectKind::Database | ObjectKind::Tablespace => {
+                self.ignore(
+                    "privileges on databases and tablespaces belong to the server, not to the schema",
+                );
+                return Ok(None);
+            }
+            _ => {
+                self.ignore(&format!("privileges on a {kind} are not part of the schema model"));
+                return Ok(None);
+            }
+        };
+        Ok(Some(found))
+    }
+
+    /// The identity column whose sequence has this name: its table and name.
+    fn find_identity(&self, name: &ObjectName) -> Option<(QualifiedName, String)> {
+        let wanted = truncate(name.name());
+        let schemas: Vec<String> = match name.schema() {
+            Some(schema) => vec![schema.to_string()],
+            None => self.catalog.search_path.clone(),
+        };
+        schemas.iter().filter_map(|s| self.catalog.schemas.get(s)).find_map(|schema| {
+            schema.tables.values().find_map(|table| {
+                let column = table
+                    .columns
+                    .iter()
+                    .find(|c| c.identity.as_ref().is_some_and(|i| i.sequence.name == wanted))?;
+                Some((table.name.clone(), column.name.clone()))
+            })
+        })
+    }
+
+    /// The privileges given or taken, each on the object or on one column.
+    fn privileges(
+        &self,
+        kind: AclKind,
+        slot: &Slot,
+        privileges: &Privileges,
+    ) -> R<Vec<(Option<String>, privileges::Privilege)>> {
+        let check_column = |this: &Self, column: &Ident| -> R<String> {
+            let name = truncate(&column.name);
+            match slot {
+                Slot::Table(table)
+                    if this
+                        .catalog
+                        .table(&table.schema, &table.name)
+                        .expect("found before")
+                        .column(&name)
+                        .is_some() =>
+                {
+                    Ok(name)
+                }
+                Slot::Table(table) => {
+                    this.err_at(column.span, format!("column {name} of {table} does not exist"))
+                }
+                Slot::View(_) => this.err_at(
+                    column.span,
+                    "pgc does not model privileges on the columns of views; grant on the whole view",
+                ),
+                _ => this
+                    .err_at(column.span, format!("a {} has no columns to grant privileges on", kind.name())),
+            }
+        };
+        let mut out = Vec::new();
+        match privileges {
+            Privileges::All(columns) if columns.is_empty() => {
+                out.extend(kind.all().iter().map(|p| (None, *p)))
+            }
+            Privileges::All(columns) => {
+                for column in columns {
+                    let name = check_column(self, column)?;
+                    out.extend(AclKind::Column.all().iter().map(|p| (Some(name.clone()), *p)));
+                }
+            }
+            Privileges::List(list) => {
+                for privilege in list {
+                    let Some(parsed) = privileges::Privilege::parse(&privilege.name.name) else {
+                        return self.err_at(
+                            privilege.name.span,
+                            format!("unrecognized privilege type {}", privilege.name.name),
+                        );
+                    };
+                    let on = if privilege.columns.is_empty() { kind } else { AclKind::Column };
+                    if !on.all().contains(&parsed) {
+                        return self.err_at(
+                            privilege.name.span,
+                            format!("invalid privilege type {} for {}", parsed.name(), on.name()),
+                        );
+                    }
+                    if privilege.columns.is_empty() {
+                        out.push((None, parsed));
+                    }
+                    for column in &privilege.columns {
+                        out.push((Some(check_column(self, column)?), parsed));
+                    }
+                }
+            }
+        }
+        Ok(out)
+    }
+
+    fn acl_mut(&mut self, slot: &Slot, column: Option<&str>) -> &mut Acl {
+        match slot {
+            Slot::Schema(name) => &mut self.catalog.schema_mut(name).acl,
+            Slot::Table(name) => {
+                let table =
+                    self.catalog.schema_mut(&name.schema).tables.get_mut(&name.name).expect("found before");
+                match column {
+                    Some(column) => {
+                        &mut table.columns.iter_mut().find(|c| c.name == column).expect("checked before").acl
+                    }
+                    None => &mut table.acl,
+                }
+            }
+            Slot::View(name) => {
+                &mut self.catalog.schema_mut(&name.schema).views.get_mut(&name.name).expect("found").acl
+            }
+            Slot::Sequence(name) => {
+                &mut self.catalog.schema_mut(&name.schema).sequences.get_mut(&name.name).expect("found").acl
+            }
+            Slot::Function(schema, key) => {
+                &mut self.catalog.schema_mut(schema).functions.get_mut(key).expect("found").acl
+            }
+            Slot::Identity(table, column) => {
+                let table =
+                    self.catalog.schema_mut(&table.schema).tables.get_mut(&table.name).expect("found");
+                let column = table.columns.iter_mut().find(|c| c.name == *column).expect("found");
+                &mut column.identity.as_mut().expect("an identity column").acl
+            }
+            Slot::Type(name) => {
+                &mut self.catalog.schema_mut(&name.schema).types.get_mut(&name.name).expect("found").acl
+            }
+        }
+    }
+
     fn drop(&mut self, object: &ObjectRef, drop: &ast::Drop) -> R<()> {
         let missing = |this: &mut Self, what: &str, name: &dyn fmt::Display, span: Span| {
             if drop.if_exists {
@@ -3062,6 +3435,7 @@ fn new_column(name: String, data_type: DataType) -> Column {
         statistics: None,
         parameters: vec![],
         comment: None,
+        acl: Acl::new(),
     }
 }
 

@@ -25,7 +25,7 @@ pub fn available() -> bool {
 pub fn dump(url: &str, reporter: &mut Reporter) -> Option<Source> {
     let program = pg_dump();
     let output = Command::new(&program)
-        .args(["--schema-only", "--no-owner", "--no-privileges", "--exclude-schema=pgc", "--dbname", url])
+        .args(["--schema-only", "--no-owner", "--exclude-schema=pgc", "--dbname", url])
         .output();
     let output = match output {
         Ok(output) => output,
@@ -63,10 +63,28 @@ pub fn dump(url: &str, reporter: &mut Reporter) -> Option<Source> {
 }
 
 /// A dump in the model.
+/// pg_dump's `select pg_catalog.set_config('search_path', '', false)`, or a `set search_path`.
+fn is_search_path(statement: &pgc::ast::Statement) -> bool {
+    match &statement.kind {
+        pgc::ast::StatementKind::Set(set) => set.name.name() == "search_path",
+        pgc::ast::StatementKind::Query(_) => {
+            pgc::to_sql(std::slice::from_ref(statement)).to_lowercase().contains("set_config('search_path'")
+        }
+        _ => false,
+    }
+}
+
 pub fn model(source: &Source, reporter: &mut Reporter) -> Option<Catalog> {
     let statements = pgc::parse(&source.text).map_err(|error| reporter.parse_error(source, &error)).ok()?;
     let mut catalog = Catalog::new();
     for statement in &statements {
+        // pg_dump empties the search path, as it qualifies every name. The
+        // default path means the same for such SQL, as pg_catalog comes
+        // first anyway, and spares the SQL pgc writes from this model a
+        // `set search_path = ''` before each object.
+        if is_search_path(statement) {
+            continue;
+        }
         // Notes are about what the model leaves out, which the files leave
         // out the same way.
         if let Err(error) = catalog.apply(statement) {
