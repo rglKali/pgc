@@ -8,6 +8,7 @@ mod query;
 mod report;
 mod schema;
 mod summary;
+mod tidy;
 
 use std::io::{self, Write};
 use std::path::PathBuf;
@@ -43,6 +44,7 @@ The usual loop:
   pgc schema gen              write it as a migration to review
   pgc schema apply            run new migrations on the database
   pgc query go                write Go for the queries (or: pgc query py)
+  pgc fmt && pgc lint         format the SQL files, and check them for mistakes
 
 Settings come from flags, then environment variables, then pgc.toml (looked
 for in the current directory and those above it), then defaults:
@@ -54,6 +56,9 @@ for in the current directory and those above it), then defaults:
   --out          PGC_GO_OUT        [query.go] out        default: db
   --package      PGC_GO_PACKAGE    [query.go] package    default: the out directory's name
   --out          PGC_PY_OUT        [query.py] out        default: db
+  --width                          [format] width        default: 88
+  --keywords                       [format] keywords     default: lower
+  --ignore                         [lint] ignore         default: none
   --config       PGC_CONFIG        the settings file     default: pgc.toml
 
 Output that commands produce, such as SQL, goes to standard output. Errors,
@@ -175,15 +180,97 @@ schema/, migrations/ and queries/ directories. Existing files are kept.")]
     #[command(subcommand, long_about = QUERY_LONG_ABOUT, after_long_help = QUERY_AFTER_LONG_HELP)]
     Query(QueryCommand),
 
-    /// Print SQL in a normalised form
-    #[command(long_about = "\
-Print SQL in a normalised form: one statement after the other, keywords in
-upper case, names quoted only where needed. Comments and the original layout
-are not kept.")]
+    /// Format SQL files in place
+    #[command(
+        long_about = "\
+Format SQL files in place: the schema and query files, or the files and
+directories given. Migrations are left alone, as changing one changes its
+checksum.
+
+Each statement stays on one line if it fits. If not, each clause starts a line,
+and a clause that does not fit puts its items one per line:
+
+  select
+      u.id,
+      count(o.id) as orders
+  from users as u
+  left join orders as o on o.user_id = u.id
+  where u.created_at > now() - interval '7 days'
+  group by u.id;
+
+Keywords are lower case, or upper case with --keywords upper. Names, types and
+functions are lower case, as PostgreSQL reads unquoted names that way anyway.
+Comments stay where they are, and so does an empty line wherever there was one.
+
+pgc checks that the formatted file has the same statements as before, and
+leaves the file as is otherwise. Files that do not parse are reported and left
+as is.",
+        after_long_help = "\
+Examples:
+  pgc fmt                     format the schema and query files
+  pgc fmt --check             fail if any would change, for CI
+  pgc fmt schema/users.sql    format one file
+  pgc fmt - < in.sql          format standard input to standard output"
+    )]
     Fmt {
-        /// Files to read, or - for standard input.
-        #[arg(default_value = "-")]
-        files: Vec<PathBuf>,
+        /// Files or directories to format, or - to format standard input to standard output
+        /// [default: the schema and query directories]
+        paths: Vec<PathBuf>,
+        /// Change nothing; list the files that would change, and fail if there are any.
+        #[arg(long)]
+        check: bool,
+        /// The line length to keep within [default: 88, or [format] width in pgc.toml]
+        #[arg(long, value_name = "COLUMNS")]
+        width: Option<usize>,
+        /// The case of keywords [default: lower, or [format] keywords in pgc.toml]
+        #[arg(long, value_enum, value_name = "CASE")]
+        keywords: Option<KeywordCase>,
+    },
+
+    /// Find likely mistakes and bad practices in SQL files
+    #[command(
+        long_about = "\
+Find likely mistakes and bad practices in the schema and query files, or in
+the files and directories given:
+
+  - queries that do not do what they seem to: `= NULL`, NOT IN with a subquery,
+    LIMIT without ORDER BY
+  - schema choices to avoid: timestamp without time zone, varchar(n), json,
+    serial, money, 4-byte keys, tables without a primary key, foreign keys no
+    index starts with
+  - aliases without AS or never used, and names that need or have needless quotes
+
+`pgc lint --rules` lists the rules, `pgc lint --explain RULE` says why one
+matters. Rules about the schema see all the files together, so an index in
+one file counts for a foreign key in another. Migrations are left out.
+
+To allow a finding, end its line with `-- noqa: RULE` (or `-- noqa` for all
+rules), or ignore the rule with --ignore or [lint] ignore in pgc.toml.
+
+The exit status is 1 if anything is found.",
+        after_long_help = "\
+Examples:
+  pgc lint                            check the schema and query files
+  pgc lint --fix                      also fix what can be fixed safely
+  pgc lint --ignore prefer-text       skip a rule
+  pgc lint --explain null-comparison  why a rule matters"
+    )]
+    Lint {
+        /// Files or directories to check, or - for standard input
+        /// [default: the schema and query directories]
+        paths: Vec<PathBuf>,
+        /// Fix what can be fixed, in place, and report the rest.
+        #[arg(long)]
+        fix: bool,
+        /// Rules not to check, separated by commas. Adds to [lint] ignore in pgc.toml.
+        #[arg(long, value_name = "RULES")]
+        ignore: Vec<String>,
+        /// List the rules.
+        #[arg(long, conflicts_with_all = ["paths", "fix", "explain"])]
+        rules: bool,
+        /// Say what a rule finds, why it matters and what to do instead.
+        #[arg(long, value_name = "RULE")]
+        explain: Option<String>,
     },
 
     /// Print the syntax tree of SQL, for debugging pgc
@@ -345,6 +432,14 @@ default), arrays are lists. Values that can be NULL are `T | None`.")]
 }
 
 #[derive(Clone, Copy, clap::ValueEnum)]
+enum KeywordCase {
+    /// select, from, where
+    Lower,
+    /// SELECT, FROM, WHERE
+    Upper,
+}
+
+#[derive(Clone, Copy, clap::ValueEnum)]
 enum NewKind {
     /// One row, or none
     One,
@@ -372,7 +467,6 @@ fn main() -> ExitCode {
         Command::Parse { files } => {
             each_file(&files, &mut reporter, |statements| format!("{statements:#?}\n"))
         }
-        Command::Fmt { files } => each_file(&files, &mut reporter, pgc::to_sql),
         command => match Config::load(&overrides) {
             Err(error) => {
                 reporter.error(&error);
@@ -411,7 +505,24 @@ fn main() -> ExitCode {
                     }
                     QueryCommand::Py { out } => query::py(&config, out, verbose, &mut reporter),
                 },
-                Command::Fmt { .. } | Command::Parse { .. } => unreachable!(),
+                Command::Fmt { paths, check, width, keywords } => {
+                    let mut options = config.format.clone();
+                    if let Some(width) = width {
+                        options.width = width;
+                    }
+                    match keywords {
+                        Some(KeywordCase::Lower) => options.keywords = pgc::format::Case::Lower,
+                        Some(KeywordCase::Upper) => options.keywords = pgc::format::Case::Upper,
+                        None => {}
+                    }
+                    tidy::fmt(&config, &paths, check, &options, &mut reporter)
+                }
+                Command::Lint { rules: true, .. } => Some(tidy::rules()),
+                Command::Lint { explain: Some(rule), .. } => tidy::explain(&rule, &mut reporter),
+                Command::Lint { paths, fix, ignore, .. } => {
+                    tidy::lint(&config, &paths, fix, &ignore, &mut reporter)
+                }
+                Command::Parse { .. } => unreachable!(),
             },
         },
     };

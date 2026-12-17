@@ -21,6 +21,7 @@ mod ddl;
 mod dml;
 mod expr;
 mod query;
+pub mod visit;
 
 pub use ddl::*;
 pub use dml::*;

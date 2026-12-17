@@ -522,6 +522,7 @@ impl Parser<'_> {
     /// The arguments and trailing clauses of a function call.
     pub(super) fn parse_call(&mut self, name: ObjectName) -> Result<FunctionCall> {
         let mut call = function_call(name, vec![]);
+        self.mark_function();
         self.expect(T::LParen)?;
         if self.at("*") && self.nth_at(1, T::RParen) {
             self.bump();

@@ -24,6 +24,20 @@ pub(crate) struct Parser<'a> {
     /// For each `(` token, the index of the matching `)`.
     closing: Vec<usize>,
     depth: usize,
+    /// What each word token turned out to be.
+    pub(crate) roles: Vec<WordRole>,
+}
+
+/// What a word is in the statement: keywords can also be names, as in
+/// `SELECT name FROM t`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum WordRole {
+    Keyword,
+    Name,
+    /// A name, or a keyword such as `INTEGER`, that is part of a data type.
+    Type,
+    /// The name of a function, just before its `(`.
+    Function,
 }
 
 /// Something a single token can be compared with: a keyword, a token kind, or
@@ -75,6 +89,13 @@ impl Pattern for &str {
     }
 }
 
+/// Statements, with the tokens of the source and the role of each.
+pub(crate) fn parse_with_roles(source: &str) -> Result<(Vec<Statement>, Vec<Token>, Vec<WordRole>)> {
+    let mut parser = Parser::new(source)?;
+    let statements = parser.parse_script()?;
+    Ok((statements, parser.tokens, parser.roles))
+}
+
 impl<'a> Parser<'a> {
     pub fn new(source: &'a str) -> Result<Self> {
         let tokens = tokenize(source)?;
@@ -91,7 +112,11 @@ impl<'a> Parser<'a> {
                 _ => {}
             }
         }
-        Ok(Parser { source, tokens, pos: 0, closing, depth: 0 })
+        let roles = tokens
+            .iter()
+            .map(|t| if matches!(t.kind, T::Ident(_)) { WordRole::Name } else { WordRole::Keyword })
+            .collect();
+        Ok(Parser { source, tokens, pos: 0, closing, depth: 0, roles })
     }
 
     pub fn parse_script(&mut self) -> Result<Vec<Statement>> {
@@ -339,6 +364,22 @@ impl<'a> Parser<'a> {
         found
     }
 
+    /// Marks the token before the next one, a `(`, as a function name.
+    fn mark_function(&mut self) {
+        if self.pos > 0 && self.at(T::LParen) {
+            self.roles[self.pos - 1] = WordRole::Function;
+        }
+    }
+
+    /// Marks the tokens from `from` up to the next one as a data type.
+    fn mark_type(&mut self, from: usize) {
+        for i in from..self.pos {
+            if matches!(self.tokens[i].kind, T::Keyword(_) | T::Ident(_)) {
+                self.roles[i] = WordRole::Type;
+            }
+        }
+    }
+
     /// Start offset of the next token.
     fn start(&self) -> usize {
         self.tokens[self.pos].span.start
@@ -430,6 +471,7 @@ impl<'a> Parser<'a> {
             _ => unreachable!("checked by nth_is_name"),
         };
         let span = self.tokens[self.pos].span;
+        self.roles[self.pos] = WordRole::Name;
         self.bump();
         Ok(Ident { name, span })
     }

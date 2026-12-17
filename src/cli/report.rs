@@ -58,6 +58,11 @@ impl Reporter {
         self.failed
     }
 
+    /// Makes the command fail without a message of its own.
+    pub fn fail(&mut self) {
+        self.failed = true;
+    }
+
     fn paint(&self, code: &str, text: &str) -> String {
         if self.color { format!("\x1b[{code}m{text}\x1b[0m") } else { text.to_string() }
     }

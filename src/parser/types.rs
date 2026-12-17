@@ -8,8 +8,10 @@ impl Parser<'_> {
         let mut data_type = match self.parse_builtin_type(false)? {
             Some(data_type) => data_type,
             None => {
+                let from = self.pos;
                 let first = self.parse_name(TYPE_FUNC_NAME)?;
                 let name = self.parse_name_rest(first)?;
+                self.mark_type(from);
                 let modifiers = self.opt_paren_list(Self::parse_expr)?;
                 DataType { modifiers, ..plain(name) }
             }
@@ -52,6 +54,15 @@ impl Parser<'_> {
     /// Types spelled with keywords. `constant` is set for the type of a typed
     /// literal, where `char 'abc'` does not mean `char(1)`.
     pub(super) fn parse_builtin_type(&mut self, constant: bool) -> Result<Option<DataType>> {
+        let from = self.pos;
+        let data_type = self.parse_builtin_type_words(constant)?;
+        if data_type.is_some() {
+            self.mark_type(from);
+        }
+        Ok(data_type)
+    }
+
+    fn parse_builtin_type_words(&mut self, constant: bool) -> Result<Option<DataType>> {
         let start = self.start();
         let T::Keyword(keyword) = *self.peek() else { return Ok(None) };
         if keyword == K::Double && !self.nth_at(1, K::Precision) {

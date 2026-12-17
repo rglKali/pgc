@@ -17,6 +17,24 @@ struct File {
     database: DatabaseFile,
     #[serde(default)]
     query: QueryFile,
+    #[serde(default)]
+    format: FormatFile,
+    #[serde(default)]
+    lint: LintFile,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct FormatFile {
+    width: Option<usize>,
+    keywords: Option<String>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct LintFile {
+    #[serde(default)]
+    ignore: Vec<String>,
 }
 
 #[derive(Deserialize, Default)]
@@ -79,6 +97,9 @@ pub struct Config {
     pub go_out: PathBuf,
     pub go_package: Option<String>,
     pub py_out: PathBuf,
+    pub format: pgc::format::Options,
+    /// Lint rules not to check.
+    pub lint_ignore: Vec<String>,
 }
 
 fn env(name: &str) -> Option<String> {
@@ -138,6 +159,17 @@ impl Config {
             go_out: resolve(&None, "PGC_GO_OUT", &file.query.go.out, "db"),
             go_package: env("PGC_GO_PACKAGE").or(file.query.go.package),
             py_out: resolve(&None, "PGC_PY_OUT", &file.query.py.out, "db"),
+            format: pgc::format::Options {
+                width: file.format.width.unwrap_or(pgc::format::Options::default().width),
+                keywords: match file.format.keywords.as_deref() {
+                    None | Some("lower") => pgc::format::Case::Lower,
+                    Some("upper") => pgc::format::Case::Upper,
+                    Some(other) => {
+                        return Err(format!("[format] keywords is \"lower\" or \"upper\", not {other:?}"));
+                    }
+                },
+            },
+            lint_ignore: file.lint.ignore,
             file: path,
         })
     }
@@ -172,4 +204,14 @@ out = "db"
 [query.py]
 # Where `pgc query py` writes queries.py.
 out = "db"
+
+[format]
+# The line length `pgc fmt` keeps within, where it can.
+width = 88
+# The case of keywords: "lower" or "upper".
+keywords = "lower"
+
+[lint]
+# Rules `pgc lint` does not check; `pgc lint --rules` lists them.
+ignore = []
 "#;

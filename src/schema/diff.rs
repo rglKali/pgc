@@ -791,7 +791,30 @@ impl Differ<'_> {
             }
             _ => {}
         }
-        if old.default != new.default && new.identity.is_none() {
+        // A default that goes, or makes way for an identity, goes first: before the
+        // sequence it uses is dropped, and before ADD GENERATED, which a default
+        // blocks.
+        let default_goes = old.default.is_some()
+            && (new.identity.is_some() || (new.default.is_none() && old.default != new.default));
+        if default_goes {
+            let uses_sequence = old.default.as_ref().is_some_and(|d| d.to_string().contains("nextval("));
+            if uses_sequence && new.identity.is_some() && old.identity.is_none() {
+                self.warn(format!(
+                    "{table}.{column} becomes an identity column, whose sequence starts again at 1. Add after it: \
+                     SELECT setval(pg_get_serial_sequence('{table}', '{column}'), max({column})) FROM {table};",
+                    column = ident(&new.name)
+                ));
+            }
+            if uses_sequence {
+                let action = AlterTableAction::AlterColumn {
+                    name: ident(&new.name),
+                    action: AlterColumnAction::DropDefault,
+                };
+                self.drops[Phase::Columns as usize].push((None, alter_table(table, false, action)));
+            } else {
+                actions.insert(0, AlterColumnAction::DropDefault);
+            }
+        } else if old.default != new.default && new.identity.is_none() {
             actions.push(match &new.default {
                 Some(default) => AlterColumnAction::SetDefault(default.clone()),
                 None => AlterColumnAction::DropDefault,

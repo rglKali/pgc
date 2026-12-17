@@ -12,8 +12,10 @@
 
 pub mod ast;
 mod error;
+pub mod format;
 mod keywords;
 mod lexer;
+pub mod lint;
 mod parser;
 mod power;
 mod printer;

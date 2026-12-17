@@ -1010,6 +1010,7 @@ impl Parser<'_> {
     }
 
     pub(super) fn parse_function_params(&mut self) -> Result<Vec<FunctionParam>> {
+        self.mark_function();
         self.expect(T::LParen)?;
         let params =
             if self.at(T::RParen) { vec![] } else { self.comma_separated(Self::parse_function_param)? };
@@ -1104,6 +1105,7 @@ impl Parser<'_> {
             self.expect(K::Procedure)?;
         }
         let function = self.parse_function_name()?;
+        self.mark_function();
         self.expect(T::LParen)?;
         let args = if self.at(T::RParen) { vec![] } else { self.comma_separated(Self::parse_trigger_arg)? };
         self.expect(T::RParen)?;

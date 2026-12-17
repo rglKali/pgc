@@ -167,7 +167,23 @@ pub fn diff(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<S
         ));
         return Some(String::new());
     }
-    Some(plan.changes.to_sql())
+    Some(styled(config, &plan.changes))
+}
+
+/// The SQL of changes, formatted as `pgc fmt` would.
+fn styled(config: &Config, changes: &Changes) -> String {
+    let sql = changes.to_sql();
+    match pgc::format::format(&sql, &config.format) {
+        // Only if it is sure to be the same statements.
+        Ok(out)
+            if pgc::parse(&out).is_ok_and(|after| {
+                pgc::parse(&sql).is_ok_and(|before| pgc::to_sql(&before) == pgc::to_sql(&after))
+            }) =>
+        {
+            out
+        }
+        _ => sql,
+    }
 }
 
 fn describe_migrations(config: &Config, migrations: &[Migration]) -> String {
@@ -209,7 +225,7 @@ fn write_migration(
         }
     }
     text.push('\n');
-    text.push_str(&changes.to_sql());
+    text.push_str(&styled(config, changes));
     std::fs::write(&path, text).map_err(|e| reporter.error(&format!("{}: {e}", path.display()))).ok()?;
     Some(path)
 }
@@ -263,7 +279,7 @@ pub fn check(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<
         config.schema.display()
     ));
     show_warnings(&plan.changes, reporter);
-    Some(plan.changes.to_sql())
+    Some(styled(config, &plan.changes))
 }
 
 /// The migrations the database has run, checked against the files.
@@ -333,7 +349,7 @@ pub fn apply(
         show_warnings(&plan.changes, reporter);
         if dry_run {
             output.push_str("-- A new migration, which `pgc schema apply` would generate:\n");
-            output.push_str(&plan.changes.to_sql());
+            output.push_str(&styled(config, &plan.changes));
             output.push('\n');
         } else {
             let path = write_migration(config, name, &plan.changes, reporter)?;

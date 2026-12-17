@@ -32,7 +32,7 @@ fn schema_errors_show_the_source() {
 
 #[test]
 fn parse_errors_show_the_source() {
-    let output = pgc(&["fmt"], "SELECT 1;\nSELECT FROM WHERE;\n");
+    let output = pgc(&["fmt", "-"], "SELECT 1;\nSELECT FROM WHERE;\n");
     assert!(!output.status.success());
     let stderr = text(&output.stderr);
     assert!(stderr.starts_with("error: "), "{stderr}");
@@ -183,5 +183,62 @@ fn query_new_starts_and_extends_files() {
     assert!(file.contains("\n\n-- name: ListPeople :many\n"), "{file}");
     let again = pgc_in(&dir, &["query", "new", "GetPerson", "--file", "queries/get_person.sql"]);
     assert!(!again.status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn fmt_formats_files_in_place_and_checks() {
+    let dir = project(
+        "fmt",
+        &[
+            ("schema/s.sql", "CREATE TABLE t (id BIGINT PRIMARY KEY);\n"),
+            ("queries/q.sql", "-- name: Get :one\nSELECT id FROM t WHERE id = @id;\n"),
+            ("migrations/1_init.sql", "CREATE TABLE t (id BIGINT PRIMARY KEY);\n"),
+        ],
+    );
+    let check = pgc_in(&dir, &["fmt", "--check"]);
+    assert!(!check.status.success());
+    assert_eq!(text(&check.stdout), "schema/s.sql\nqueries/q.sql\n");
+    assert!(pgc_in(&dir, &["fmt"]).status.success());
+    let schema = std::fs::read_to_string(dir.join("schema/s.sql")).unwrap();
+    assert_eq!(schema, "create table t (\n    id bigint primary key\n);\n");
+    let queries = std::fs::read_to_string(dir.join("queries/q.sql")).unwrap();
+    assert_eq!(queries, "-- name: Get :one\nselect id from t where id = @id;\n");
+    let migration = std::fs::read_to_string(dir.join("migrations/1_init.sql")).unwrap();
+    assert_eq!(migration, "CREATE TABLE t (id BIGINT PRIMARY KEY);\n", "migrations are left alone");
+    assert!(pgc_in(&dir, &["fmt", "--check"]).status.success());
+    let upper = pgc(&["fmt", "--keywords", "upper", "-"], "select 1");
+    assert_eq!(text(&upper.stdout), "SELECT 1;\n");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn lint_reports_fixes_and_explains() {
+    let dir = project(
+        "lint",
+        &[
+            ("schema/s.sql", "create table t (id bigint primary key, at timestamp);\n"),
+            ("queries/q.sql", "-- name: Get :many\nselect id from t x where at = null;\n"),
+        ],
+    );
+    let output = pgc_in(&dir, &["lint"]);
+    assert!(!output.status.success());
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("warning: at is a timestamp without time zone: use timestamptz [prefer-timestamptz]\n --> schema/s.sql:1:40"), "{stderr}");
+    assert!(stderr.contains("[null-comparison]") && stderr.contains("[unused-alias]"), "{stderr}");
+    assert!(stderr.contains("3 problems left, 2 fixable with --fix"), "{stderr}");
+
+    let fixed = pgc_in(&dir, &["lint", "--fix", "--ignore", "prefer-timestamptz"]);
+    assert!(fixed.status.success(), "{}", text(&fixed.stderr));
+    let query = std::fs::read_to_string(dir.join("queries/q.sql")).unwrap();
+    assert_eq!(query, "-- name: Get :many\nselect id from t where at is null;\n");
+
+    let explain = pgc_in(&dir, &["lint", "--explain", "null-comparison"]);
+    assert!(
+        text(&explain.stdout)
+            .starts_with("null-comparison: `= NULL` and `<> NULL`, which are never true\n\n")
+    );
+    let rules = pgc_in(&dir, &["lint", "--rules"]);
+    assert!(text(&rules.stdout).lines().count() >= 15);
     std::fs::remove_dir_all(dir).unwrap();
 }
