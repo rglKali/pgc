@@ -3,31 +3,37 @@
 -    ADD CONSTRAINT idxpart_1_id_data_excl EXCLUDE USING gist (a WITH =, b WITH &&);
 +    ADD CONSTRAINT idx_excl_part_1_a_b_excl EXCLUDE USING gist (a WITH =, b WITH &&);
 +Name: idx_excl_part_1_a_b_excl; Type: INDEX ATTACH; Schema: public; Owner: -
++--
 +
 +ALTER INDEX public.idxpart_id_data_excl ATTACH PARTITION public.idx_excl_part_1_a_b_excl;
 +
 +Name: idxpart21_a_idx; Type: INDEX ATTACH; Schema: public; Owner: -
++--
 +
 +ALTER INDEX public.idxpart2_a_idx ATTACH PARTITION public.idxpart21_a_idx;
 +
 +Name: idxpart21_a_idx; Type: INDEX; Schema: public; Owner: -
++--
 +
 +CREATE INDEX idxpart21_a_idx ON public.idxpart21 USING btree (a);
 +
 -Name: idxpart_1_id_data_excl; Type: INDEX ATTACH; Schema: public; Owner: -
+---
 -
 -ALTER INDEX public.idxpart_id_data_excl ATTACH PARTITION public.idxpart_1_id_data_excl;
 -
+-
 -Name: regress_constr_partition1 regress_constr_partition1_pkey; Type: CONSTRAINT; Schema: public; Owner: -
+---
 -
 -ALTER TABLE ONLY public.regress_constr_partition1
 -    ADD CONSTRAINT regress_constr_partition1_pkey PRIMARY KEY (a);
--
 -Name: regress_constr_partition1_pkey; Type: INDEX ATTACH; Schema: public; Owner: -
 +Name: regress_constr_partition1_a_idx; Type: INDEX ATTACH; Schema: public; Owner: -
 -ALTER INDEX public.regress_constr_partitioned_a_idx ATTACH PARTITION public.regress_constr_partition1_pkey;
 +ALTER INDEX public.regress_constr_partitioned_a_idx ATTACH PARTITION public.regress_constr_partition1_a_idx;
 +
 +Name: regress_constr_partition1_a_idx; Type: INDEX; Schema: public; Owner: -
++--
 +
 +CREATE UNIQUE INDEX regress_constr_partition1_a_idx ON public.regress_constr_partition1 USING btree (a);

@@ -223,6 +223,78 @@ pub fn pascal(name: &str) -> String {
     if name.is_empty() || name.starts_with(|c: char| c.is_ascii_digit()) { format!("X{name}") } else { name }
 }
 
+/// `getUser`, for TypeScript functions, fields and parameters.
+pub fn camel(name: &str) -> String {
+    let pascal = pascal(name);
+    if pascal.starts_with('X') && words(name).first().is_none_or(|w| !w.starts_with('x')) {
+        // A name that starts with a digit keeps the X that `pascal` gave it.
+        return format!("x{}", &pascal[1..]);
+    }
+    let mut chars = pascal.chars();
+    chars.next().map_or_else(String::new, |first| first.to_lowercase().chain(chars).collect())
+}
+
+/// Words a TypeScript function cannot be named, in strict mode and in
+/// modules.
+const TYPESCRIPT_RESERVED: &[&str] = &[
+    "arguments",
+    "as",
+    "await",
+    "break",
+    "case",
+    "catch",
+    "class",
+    "const",
+    "continue",
+    "debugger",
+    "default",
+    "delete",
+    "do",
+    "else",
+    "enum",
+    "eval",
+    "export",
+    "extends",
+    "false",
+    "finally",
+    "for",
+    "function",
+    "if",
+    "implements",
+    "import",
+    "in",
+    "instanceof",
+    "interface",
+    "let",
+    "new",
+    "null",
+    "package",
+    "private",
+    "protected",
+    "public",
+    "return",
+    "static",
+    "super",
+    "switch",
+    "this",
+    "throw",
+    "true",
+    "try",
+    "typeof",
+    "var",
+    "void",
+    "while",
+    "with",
+    "yield",
+];
+
+/// A TypeScript function of a generated module: avoids reserved words and
+/// `pgc`, the name the module imports pgc.ts as.
+pub fn typescript_function(name: &str) -> String {
+    let out = camel(name);
+    if TYPESCRIPT_RESERVED.contains(&out.as_str()) || out == "pgc" { format!("{out}_") } else { out }
+}
+
 /// Makes each name unique by adding `_2`, `_3` and so on.
 pub fn unique(names: Vec<String>) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
@@ -254,6 +326,10 @@ mod tests {
         assert_eq!(snake("GetUserByID"), "get_user_by_id");
         assert_eq!(python_local("from"), "from_");
         assert_eq!(pascal("get_user"), "GetUser");
+        assert_eq!(camel("GetUserByID"), "getUserById");
+        assert_eq!(camel("created_at"), "createdAt");
+        assert_eq!(camel("2fa"), "x2fa");
+        assert_eq!(typescript_function("Delete"), "delete_");
         assert_eq!(unique(vec!["id".into(), "id".into(), "name".into()]), ["id", "id_2", "name"]);
     }
 }

@@ -67,6 +67,8 @@ struct QueryFile {
     go: GoFile,
     #[serde(default)]
     py: PyFile,
+    #[serde(default)]
+    ts: TsFile,
 }
 
 #[derive(Deserialize, Default)]
@@ -79,6 +81,12 @@ struct GoFile {
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct PyFile {
+    out: Option<PathBuf>,
+}
+
+#[derive(Deserialize, Default)]
+#[serde(deny_unknown_fields)]
+struct TsFile {
     out: Option<PathBuf>,
 }
 
@@ -106,6 +114,7 @@ pub struct Config {
     pub go_out: PathBuf,
     pub go_package: Option<String>,
     pub py_out: PathBuf,
+    pub ts_out: PathBuf,
     pub format: pgc::format::Options,
     /// Lint rules not to check.
     pub lint_ignore: Vec<String>,
@@ -171,6 +180,7 @@ impl Config {
             go_out: resolve(&None, "PGC_GO_OUT", &file.query.go.out, "db"),
             go_package: env("PGC_GO_PACKAGE").or(file.query.go.package),
             py_out: resolve(&None, "PGC_PY_OUT", &file.query.py.out, "db"),
+            ts_out: resolve(&None, "PGC_TS_OUT", &file.query.ts.out, "db"),
             format: pgc::format::Options {
                 width: file.format.width.unwrap_or(pgc::format::Options::default().width),
                 keywords: match file.format.keywords.as_deref() {
@@ -214,8 +224,8 @@ fn check_release(pin: &str, path: &Path) -> Result<(), String> {
     } else {
         format!(
             "{} pins pgc {pin}, and this is pgc {version}. Install pgc {pin}; or move the project to \
-             {RELEASE}: set pgc = \"{RELEASE}\" in it, run `pgc query go` or `pgc query py` to regenerate \
-             the code, and commit both together",
+             {RELEASE}: set pgc = \"{RELEASE}\" in it, run `pgc query go`, `py` or `ts` to regenerate the \
+             code, and commit both together",
             path.display()
         )
     })
@@ -260,6 +270,10 @@ out = "db"
 
 [query.py]
 # Where `pgc query py` writes pgc.py, and a module per query file.
+out = "db"
+
+[query.ts]
+# Where `pgc query ts` writes pgc.ts, and a module per query file.
 out = "db"
 
 [format]

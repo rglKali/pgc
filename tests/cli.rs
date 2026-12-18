@@ -725,3 +725,63 @@ fn the_project_pins_a_release_of_pgc() {
     assert!(stderr.contains("major.minor such as"), "{stderr}");
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn query_ts_writes_code() {
+    let queries = format!("{QUERIES}\n-- name: Delete :exec\ndelete from people where id = @id;\n");
+    let dir = project(
+        "ts",
+        &[
+            ("db/schema.sql", SCHEMA),
+            ("db/queries/people.sql", &queries),
+            ("db/queries/admin/stats.sql", "-- name: Moods :many\nselect distinct mood from people;\n"),
+        ],
+    );
+    let output = pgc_in(&dir, &["query", "ts"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    let shared = std::fs::read_to_string(dir.join("db/pgc.ts")).unwrap();
+    let people = std::fs::read_to_string(dir.join("db/people.ts")).unwrap();
+    let stats = std::fs::read_to_string(dir.join("db/admin/stats.ts")).unwrap();
+    assert!(shared.contains("export interface Queryable {"), "{shared}");
+    assert!(shared.contains("export type Mood = \"happy\" | \"sad\";"), "{shared}");
+    assert!(people.contains("\nimport * as pgc from \"./pgc.js\";\n"), "{people}");
+    assert!(stats.contains("\nimport * as pgc from \"../pgc.js\";\n"), "{stats}");
+    assert!(
+        people.contains(
+            "export interface GetPersonRow {\n  id: bigint;\n  name: string;\n  mood: pgc.Mood | null;\n}"
+        ),
+        "{people}"
+    );
+    assert!(people.contains("/** GetPerson finds a person. */\nexport async function getPerson(\n  db: pgc.Queryable,\n  args: { id: bigint | number },\n): Promise<GetPersonRow | null> {"), "{people}");
+    assert!(people.contains("    mood: pgc.orNull(r[2], pgc.text<pgc.Mood>),\n"), "{people}");
+    // count(*) always returns a row, and one column is returned as it is.
+    assert!(people.contains("): Promise<bigint> {"), "{people}");
+    assert!(people.contains("  return rowCount ?? 0;\n"), "{people}");
+    // A reserved word is no function name.
+    assert!(people.contains("export async function delete_("), "{people}");
+    assert!(
+        stats.contains("Promise<(pgc.Mood | null)[]>")
+            && stats.contains("rows.map((r) => pgc.orNull(r[0], pgc.text<pgc.Mood>))"),
+        "{stats}"
+    );
+
+    // `pgc check` checks the code, and finds it stale when a query file goes.
+    // (The fixture has no migrations and is not formatted: those steps fail.)
+    let failed_steps = |output: &Output| {
+        let stderr = text(&output.stderr);
+        stderr.lines().find_map(|l| l.strip_prefix("error: failed: ")).unwrap_or("").to_string()
+    };
+    assert!(!failed_steps(&pgc_in(&dir, &["check"])).contains("code"));
+    std::fs::remove_file(dir.join("db/queries/admin/stats.sql")).unwrap();
+    let stale = pgc_in(&dir, &["check"]);
+    assert!(failed_steps(&stale).contains("code"));
+    let stderr = text(&stale.stderr);
+    assert!(
+        stderr.contains("db/admin/stats.ts: stale, as its query file is gone: run `pgc query ts`"),
+        "{stderr}"
+    );
+    assert!(pgc_in(&dir, &["query", "ts"]).status.success());
+    assert!(!dir.join("db/admin/stats.ts").exists());
+    assert!(pgc_in(&dir, &["query", "ts", "--check"]).status.success());
+    std::fs::remove_dir_all(dir).unwrap();
+}

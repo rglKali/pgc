@@ -92,8 +92,15 @@ const WIDTH: usize = 88;
 /// A call, on one line if it fits after `indent` columns, else as ruff
 /// formats it: one argument a line, with a trailing comma.
 fn call(function: &str, args: &[String], indent: usize) -> String {
+    call_at(function, args, indent, indent)
+}
+
+/// A call that starts at column `start`, on a line indented by `indent`, as
+/// `r = await conn.fetchrow(...)`: it must fit from `start`, and breaks at
+/// `indent`.
+fn call_at(function: &str, args: &[String], start: usize, indent: usize) -> String {
     let line = format!("{function}({})", args.join(", "));
-    if indent + line.len() <= WIDTH && !line.contains('\n') {
+    if start + line.len() <= WIDTH && !line.contains('\n') {
         return line;
     }
     let pad = " ".repeat(indent);
@@ -297,7 +304,7 @@ fn module_body(
         let mut args = vec![constant.clone()];
         args.extend(param_names.iter().cloned());
         let await_call = |method: &str, prefix: &str| {
-            format!("    {prefix}{}\n", call(&format!("await conn.{method}"), &args, 4 + prefix.len()))
+            format!("    {prefix}{}\n", call_at(&format!("await conn.{method}"), &args, 4 + prefix.len(), 4))
         };
         match query.kind {
             Kind::One => {

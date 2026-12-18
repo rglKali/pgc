@@ -1,8 +1,8 @@
 # Working on pgc
 
 pgc is one binary for PostgreSQL: declarative schema management with generated migrations, typed query
-codegen for Go (pgx/v5) and Python (asyncpg), and a formatter and linter. [README.md](README.md) shows it
-from the user's side. This file is for whoever changes it.
+codegen for Go (pgx/v5), Python (asyncpg) and TypeScript (node-postgres), and a formatter and linter.
+[README.md](README.md) shows it from the user's side. This file is for whoever changes it.
 
 ## Principles
 
@@ -17,8 +17,8 @@ from the user's side. This file is for whoever changes it.
 - **Plain SQL in, plain SQL out.** Migrations are SQL files a person can read and edit. Queries are
   explicit SQL in `.sql` files: no query builder, and no generated per-table CRUD.
 - **One `db/` directory**, as dbmate has it: `db/schema.sql` (or a directory, with `[schema] path`),
-  `db/migrations/`, `db/queries/`, and the generated code next to them: `db/pgc.go` (or `pgc.py`)
-  and a file per query file.
+  `db/migrations/`, `db/queries/`, and the generated code next to them: `pgc.go`, `pgc.py` or
+  `pgc.ts`, and a file per query file.
 - **Lower case SQL.** pgc writes keywords in lower case by default: in `fmt`, generated migrations, lint
   fixes, help and docs.
 - **Never guess silently.** What pgc does not model is reported as ignored. What it cannot do safely is
@@ -37,19 +37,32 @@ src/
     diff.rs                         model -> model: the statements of a migration, in a safe order
     render.rs                       model -> the SQL that creates it
     names.rs                        the names PostgreSQL gives unnamed constraints and indexes
-  query/                            type and nullability inference for queries
+    casts.rs                        which column type changes convert by themselves
+    locks.rs                        the notes on statements that lock a table
+    privileges.rs                   grants and revokes, per object
+    extensions.rs                   the extensions pgc knows, and their objects
+    builtin_types.rs, expr.rs       PostgreSQL's types, and expressions compared as PostgreSQL stores them
+  query/                            type and nullability inference for queries; functions.rs, types.rs
   format/                           pgc fmt: a token-based layout printer (doc.rs)
-  lint/                             pgc lint: rules on the AST and the model
+  lint/                             pgc lint: rules on the AST and the model (rules.rs)
   plpgsql/                          PL/pgSQL bodies: a parser, and a check with the query analyser
+  suggest.rs                        "did you mean" for names
   cli/                              the pgc binary (clap)
     main.rs                         commands, options and their help
-    config.rs                       flags, PGC_* variables and pgc.toml
-    schema/                         pgc schema: commands, migration files, the summary
-    query/                          pgc query: Go and Python codegen
+    config.rs                       flags, PGC_* variables, pgc.toml and the release pin
+    report.rs, input.rs             messages (text and JSON), and reading files
+    schema/                         pgc schema: commands (mod.rs), migration files and pgc's tables
+                                    (migrations.rs), pg_dump (live.rs), the summary
+    query/                          pgc query: query files (source.rs), names, and Go, Python and
+                                    TypeScript codegen (go.rs, py.rs, ts.rs)
     tidy.rs                         pgc fmt and pgc lint
 tests/                              integration tests, one file per area
-tests/pg/                           schema pairs and the regression schema for scripts/pg-check
-scripts/pg-check                    migrations checked on a real PostgreSQL
+  pg.rs, pg/                        migrations checked on a real PostgreSQL: schema pairs, the
+                                    regression schema, and the differences known
+  codegen.rs, codegen/              generated code checked with each language's own tools, on a
+                                    schema with every type codegen maps
+  common/                           a throwaway PostgreSQL cluster, for those two
+  plpgsql/valid.sql                 PL/pgSQL that PostgreSQL 18 creates; pgc must accept it
 ```
 
 ## Checking changes
@@ -63,25 +76,44 @@ the migration to the old model, and requires that it gives exactly the new one w
 Add a case there for every diff bug.
 
 The model can be wrong in the same way on both sides, so diff changes are also checked on a real
-PostgreSQL:
+PostgreSQL. `tests/pg.rs` and `tests/codegen.rs` are ignored by a plain `cargo test`, since they need
+PostgreSQL and other tools; run them with `--ignored`:
 
 ```sh
-PG_BIN=/path/to/postgresql/18/bin scripts/pg-check          # everything
-PG_BIN=... scripts/pg-check partitions                      # one pair
+PG_BIN=/path/to/postgresql/18/bin cargo test --test pg -- --ignored --nocapture    # everything
+PG_BIN=... PG_CHECK=partitions cargo test --test pg -- --ignored --nocapture       # one pair
 ```
 
-The script starts a throwaway cluster. For each `tests/pg/NAME.old.sql` and `NAME.new.sql`, in both
+The test starts a throwaway cluster. For each `tests/pg/NAME.old.sql` and `NAME.new.sql`, in both
 directions, it migrates a database with `pgc schema gen` and `apply`. It then compares `pg_dump` with a
 database made from the target directly. It also runs the PostgreSQL regression schema from and to an
 empty database.
 - Pairs named in `tests/pg/one-way` are checked forwards only.
 - `tests/pg/regression.known` holds the accepted differences: the known gaps below. A new difference
-  fails the check.
+  fails the check. `PG_CHECK_ACCEPT=1` writes what it finds there, for a gap that changed: review
+  the diff of the file.
 
 Add a pair when changing the diff. Run it before committing diff or model changes.
 
+Codegen changes are checked with the tools of each language, which the tests in `tests/cli.rs` cannot
+stand in for:
+
+```sh
+PG_BIN=/path/to/postgresql/18/bin cargo test --test codegen -- --ignored    # go, python, typescript
+cargo test --test codegen typescript -- --ignored                           # one language
+```
+
+Each test generates code for `tests/codegen`, then runs `go vet` and `gofmt`; `ruff check`, `ruff format
+--check` and `ty`; `tsc` with every strict option and `prettier --check`. With `PG_BIN`, it also runs
+the TypeScript on PostgreSQL (`tests/codegen/main.ts`), which checks every value read back. Add a type
+to the fixture when codegen learns one. Run it before committing codegen changes.
+
 `pgc fmt` must never change statements. Its tests check that `to_sql(parse(input))` equals
 `to_sql(parse(output))`, and that formatting twice changes nothing. Keep both true for new layout rules.
+
+A PL/pgSQL construct pgc learns goes in `tests/plpgsql/valid.sql`: pgc must never refuse a body
+PostgreSQL accepts, since that stops `apply`. `tests/pg.rs` creates the file on PostgreSQL, with
+bodies checked, so that it holds only what PostgreSQL accepts.
 
 ## Conventions
 
@@ -89,127 +121,137 @@ Add a pair when changing the diff. Run it before committing diff or model change
 - Comments and messages in plain English: short sentences, saying why rather than what.
 - Commit messages: a short summary line, then what changed and why.
 
-## Roadmap
+## Stability
 
-Migrations stay explicit: the schema file is compared with what the migration files make, and the files
-are what runs everywhere. `pgc schema squash` keeps their number down. `pgc schema drift` and `pgc
-schema dev` read a live database with `pg_dump --schema-only`, parsed by pgc's own parser (`src/cli/
-schema/live.rs`). Drift compares two dumps (the one recorded in `pgc.snapshots` after `apply` or
-`down`, and today's), so it is exact; `dev` records the schema it ran with the dump, and compares the
-files with that while the dump is unchanged. `PG_CHECK_FALLBACK=1 scripts/pg-check` shows how far the
-comparison without a record (dump against the replayed migrations) is from exact.
+From 1.0, the README's "Stability" and `pgc --help` promise what 1.x keeps. Keep to it:
 
-### Privileges, roles and databases
+- Generated code, `fmt` output and the SQL `schema gen` writes change only in a minor release, never
+  in a patch: a project's pin (`pgc = "1.1"` in pgc.toml, `config::RELEASE`) runs with every patch
+  of its release, and `pgc check` must still pass after one.
+- JSON output only gains fields.
+- Commands, flags, `PGC_*` variables, `pgc.toml` keys and exit codes stay until 2.0: what goes is
+  deprecated with a warning first.
+- Migration files, `-- pgc:review`, `-- noqa` and query annotations keep their meaning.
+- pgc's own tables (`pgc.migrations`, `pgc.snapshots`) have a format, in `pgc.meta`
+  (`migrations::FORMAT`). A change to them raises it, and upgrades a database on connect.
 
-Done: **privileges** (`src/schema/privileges.rs`). Each object keeps its own list of what roles
-other than its owner may do with it, as `grant` and `revoke` leave it, `PUBLIC` and `with grant
-option` included; the defaults (`execute` on functions, `usage` on types and on the `public`
-schema) are in it from the start. The diff compares privileges after applying the structural
-changes, so an object that is dropped and made again is compared from its defaults. Drift
-compares them too.
+## How it works
 
-Out of scope, by choice:
-- **Roles** belong to the server, carry passwords, differ per environment, and infrastructure
-  tooling owns them. pgc uses them by name, and `apply` and `dev` stop when the roles the grants
-  and policies name do not exist, with the SQL to create them.
-- **Databases** are not modelled either, but `pgc schema dev` creates its database if it is
-  missing (dev databases are disposable). `apply` never creates one.
-- **Owners** and `alter default privileges`: who owns objects depends on who runs the migrations,
-  and default privileges are about objects not made yet. Grants on each object say the same, in
-  the schema file.
+### Migrations
+
+Migrations stay explicit: the schema files are compared with what the migration files make, and
+the files are what runs everywhere. `pgc schema squash` keeps their number down.
+
+`schema gen` writes plain, transactional DDL, with a `-- note:` above each statement that locks an
+existing table for longer than a moment, saying what it blocks and the lighter form to write by
+hand (`src/schema/locks.rs`). Notes do not wait for a review; warnings do (`-- pgc:review`).
+Migrations run in a transaction, unless all their statements cannot (the `concurrently` ones,
+`migrations::mode`), and then one statement at a time; a migration that mixes both is an error.
+`apply` refuses to start while the database has invalid indexes from a failed `concurrently`, and
+`status` shows migrations that ran in part.
+
+`pgc schema new NAME` writes an empty migration for a change to data, refused while the schema has
+changes no migration makes. The README's "Writing migrations by hand" says when a person writes SQL
+in a migration: data, enum values removed, decisions `gen` leaves to them, and the lighter forms
+for large tables.
+
+### Drift and dev databases
+
+`pgc schema drift` and `pgc schema dev` read a live database with `pg_dump --schema-only`, parsed by
+pgc's own parser (`src/cli/schema/live.rs`). Drift compares two dumps (the one recorded in
+`pgc.snapshots` after `apply` or `down`, and today's), so it is exact; `dev` records the schema it
+ran with the dump, and compares the files with that while the dump is unchanged.
+`PG_CHECK_FALLBACK=1` on `tests/pg.rs` shows how far the comparison without a record (dump against
+the replayed migrations) is from exact.
+
+### Privileges
+
+Each object keeps its own list of what roles other than its owner may do with it, as `grant` and
+`revoke` leave it, `PUBLIC` and `with grant option` included (`src/schema/privileges.rs`); the
+defaults (`execute` on functions, `usage` on types and on the `public` schema) are in it from the
+start. The diff compares privileges after applying the structural changes, so an object that is
+dropped and made again is compared from its defaults. Drift compares them too.
 
 ### Extensions
 
-Done: pgc knows `pgcrypto`, `uuid-ossp`, `citext`, `ltree`, `hstore` and `pg_trgm`
-(`src/schema/extensions.rs`), and `plpgsql`, which every database has. Their types, functions
-and operator classes are qualified with the extension's schema, as pg_dump writes them, so files
-and dumps compare equal. Queries get the types of their functions and operators, only when the
-schema creates the extension; otherwise the error says which `create extension` to add. The
-comment every extension comes with is compared only when both sides have one. Other extensions
-are kept as written: their types travel as text, their functions need a cast.
+pgc knows `pgcrypto`, `uuid-ossp`, `citext`, `ltree`, `hstore` and `pg_trgm`
+(`src/schema/extensions.rs`), and `plpgsql`, which every database has. Their types, functions and
+operator classes are qualified with the extension's schema, as pg_dump writes them, so files and
+dumps compare equal. Queries get the types of their functions and operators, only when the schema
+creates the extension; otherwise the error says which `create extension` to add. The comment every
+extension comes with is compared only when both sides have one. Other extensions are kept as
+written: their types travel as text, their functions need a cast.
 
-### Triggers and PL/pgSQL
+### PL/pgSQL
 
-Done: triggers were modelled already (`instead of` on views, constraint triggers, transition
-tables, `when`, enabling); `tests/pg/triggers` checks their migrations. PL/pgSQL bodies are read by
-`src/plpgsql/`, a parser for `pl_gram.y`'s statements that keeps the SQL in them as ranges, and
-checked by the `plpgsql` lint rule: each expression and query goes through the query analyser
-(`query::analyze_with`) with the function's variables in scope, as PostgreSQL has them, and an
-error where a name is both a column and a variable (`variable_conflict = error`). `new` and `old`
-are the rows of each table whose triggers call the function. What pgc cannot infer (the type of a
-function it does not know) is no finding: only what cannot work is. Findings have a `Severity`: what
-PostgreSQL rejects when it creates the function with its body checked (syntax, unknown variables,
-RAISE counts), what fails every time it runs (a column or field the table does not have, a name
-that is both a column and a variable), and what may fail (a table that does not exist, which the
-function may make). The first two are errors in every schema command, and `apply` checks them in
-the migrations it is about to run, with the schema as it is at each; `-- noqa: plpgsql` allows the
-second. `do` blocks are checked as functions of no arguments. Functions in other languages are out of scope.
+Bodies are read by `src/plpgsql/`, a parser for `pl_gram.y`'s statements that keeps the SQL in them
+as ranges, and the directives at the top (`#variable_conflict`, `#print_strict_params`, `#option`).
+The `plpgsql` lint rule puts each expression and query through the query analyser
+(`query::analyze_with`) with the function's variables in scope, as PostgreSQL has them; a name that
+is both a column and a variable is an error, unless `#variable_conflict` says which it is. `new` and
+`old` are the rows of each table whose triggers call the function. `do` blocks are checked as
+functions of no arguments.
 
-### Hand-written migrations
+What pgc cannot infer (the type of a function it does not know) is no finding: only what cannot
+work is. Findings have a `Severity`: what PostgreSQL rejects when it creates the function with its
+body checked (syntax, unknown variables, RAISE counts), what fails every time it runs (a column or
+field the table does not have, an ambiguous name), and what may fail (a table that does not exist,
+which the function may make). The first two are errors in every schema command, and `apply` checks
+them in the migrations it is about to run, with the schema as it is at each; `-- noqa: plpgsql`
+allows the second.
 
-Done: `pgc schema new NAME` writes an empty migration for a change to data, refused while the
-schema has changes no migration makes. The README's "Writing migrations by hand" says when a
-person writes SQL in a migration: data (`schema new`), decisions `gen` leaves to them (renames,
-enum values removed), and the lighter forms for large tables. Enums stay add-only in `gen`, by
-choice: removing a value is a decision about the rows that hold it.
+### Codegen
 
-### Safer migrations
+Each language gets a module per query file and a shared `pgc.go`, `pgc.py` or `pgc.ts`, which pgc
+knows as its own by the first line; it removes its files that no query file makes any more, and
+never touches others. A `:one` query that always returns a row (`count(*)`, `insert ... returning`)
+returns it without the "no row" case. A single column that may be NULL comes in a row type, so that
+"no row" and NULL differ.
 
-Done: `schema gen` writes plain, transactional DDL, with a `-- note:` above each statement that
-locks an existing table for longer than a moment, saying what it blocks and the lighter form to
-write by hand (`src/schema/locks.rs`). Notes do not wait for a review. Migrations run in a
-transaction, unless all their statements cannot (the `concurrently` ones, `migrations::mode`),
-and then one statement at a time; a migration that mixes both is an error.
+TypeScript is for node-postgres, and needs nothing but `pg` at runtime and no types from it: the
+`Queryable` interface in `pgc.ts` is what `Pool`, `Client` and `PoolClient` have in common. Each
+query asks `pg` for PostgreSQL's text (`pgc.types`) and reads each column by its type, with the
+parsers in `pgc.ts`: `pg`'s own are global and guess from type OIDs, which gives local-time dates and
+unparsed arrays of enums. `int8` is `bigint`; `numeric`, `date`, `timestamp`, `time` and `interval`
+are strings, as PostgreSQL writes them; enums are string unions, not `enum`s, which Node's type
+stripping and `erasableSyntaxOnly` refuse. Imports end in `.js`, as `tsc` and bundlers want. The
+output follows Prettier's defaults.
 
-### From an outside DX review (pgc 0.1.0)
+## Decisions
 
-Done: the codegen bugs (`?column?`, `int | None | None`, `:one` queries that always return a row),
-the `-- pgc:review` gate, `apply --no-generate` and `CI`, settings flags only where they are used,
-`status` with edited migrations, `--format json`, `pgc check`, the `foreign-key-type` rule, the
-placeholder doc warning, `apply --dry-run --sql`, completions and "did you mean".
-
-From the review of 0.3.2, before 1.0, done: `#variable_conflict`, `#print_strict_params` and
-`#option` at the top of a body (`#variable_conflict` decides what an ambiguous name means); the
-release pin (`pgc = "1.0"` in pgc.toml, `config::RELEASE`), with the release in the first line of
-generated files; `pgc.meta`, the format of pgc's own tables (`migrations::FORMAT`), checked on
-connect; the README's "Stability", which says what 1.x keeps. Keep to it: generated code, `fmt`
-output and generated SQL change only in a minor release; JSON fields are only added; flags and
-`pgc.toml` keys are deprecated, not removed, until 2.0. A change to pgc's tables raises `FORMAT`
-and upgrades them on connect.
-
-From the review of 0.3.1, done: PL/pgSQL that fails every time it runs (a field of `new` the table
-does not have) stops the schema commands too, with `-- noqa: plpgsql` to allow it; `status` shows
-migrations that ran in part and fails on invalid indexes; `do` blocks are checked.
-
-From the review of 0.3.0, done: PL/pgSQL that PostgreSQL would reject at `create` stops the schema
-commands and `apply`; invalid indexes from a failed `concurrently` show in `status` and `drift` and
-stop `apply`; `schema diff` shows lock notes; every wrong name in a body is reported; no `assert` in
-generated Python.
-
-From the review of 0.2.0, done: `pgc check` finds generated code that is out of date or stale
-(`query go --check`, `query py --check`); `apply` checks drift and roles before it writes a
-migration; drift's SQL has no `set search_path` from pg_dump; one bad query no longer hides the
-errors of the others in its file; messages about a whole file carry it as a JSON field, and `fmt`
-takes `--format json`.
+Out of scope:
+- **Roles** belong to the server, carry passwords, differ per environment, and infrastructure tooling
+  owns them. pgc uses them by name, and `apply` and `dev` stop when the roles the grants and policies
+  name do not exist, with the SQL to create them.
+- **Databases** are not modelled either, but `pgc schema dev` creates its database if it is missing
+  (dev databases are disposable). `apply` never creates one.
+- **Owners** and `alter default privileges`: who owns objects depends on who runs the migrations, and
+  default privileges are about objects not made yet. Grants on each object say the same, in the
+  schema file.
+- **Functions in languages other than PL/pgSQL and SQL** are not checked.
 
 Not taken:
-- a `:onerequired` return kind: inferring the queries that always return a row covers it;
-- `pgc schema rehash`: `down --discard` covers editing an applied migration in development;
+- Enum values removed or reordered by `gen`: it would mean a new type, and a decision about the rows
+  that hold a removed value. Enums stay add-only, and `schema new` is where a person writes it.
+- A `:onerequired` return kind: inferring the queries that always return a row covers it.
+- `pgc schema rehash`: `down --discard` covers editing an applied migration in development.
 - `--unsafe-fixes` for type rules such as `timestamp` to `timestamptz`: such a change is not a fix
-  but a change of meaning (Python gets aware datetimes instead of naive ones), and the migration it
-  leads to already warns and waits for a review. A person makes it, with the rule's explanation.
+  but a change of meaning, and the migration it leads to already warns and waits for a review.
+- A `version` field in the JSON output: the promise that fields are only added does the same.
+- `int8` as a `number` in TypeScript, which loses precision above 2^53, or as a string, which takes
+  no arithmetic.
 
-### Later
+## Later
 
 - **More extensions**, as people need them: each is an entry in `src/schema/extensions.rs`, the
   types of its functions in `query::functions::extension_call`, and its operators in
   `query::extension_binary`.
 - **PostgreSQL versions**: pgc follows PostgreSQL 18. Later: a target version, for syntax and for
   what migrations may use.
-- A lint rule for writes (`insert`, `update`, `delete`) in `stable` or `immutable` functions,
-  which PostgreSQL allows to be created and refuses when they run.
-- **Safer migrations**, the rest: `pgc lint` rules for hand-written migrations, with the same
-  checks as the notes of `schema gen` (`src/schema/locks.rs`).
+- A lint rule for writes (`insert`, `update`, `delete`) in `stable` or `immutable` functions, which
+  PostgreSQL allows to be created and refuses when they run.
+- **Safer migrations**, the rest: `pgc lint` rules for hand-written migrations, with the same checks
+  as the notes of `schema gen` (`src/schema/locks.rs`).
 
 ## Known gaps
 
@@ -225,3 +267,6 @@ Not taken:
   the README's "Writing migrations by hand" has the SQL.
 - Privileges on the columns of views are not modelled: grant on the whole view. A migration that
   makes an object again restores its grants; one written by hand must do the same.
+- `timestamptz` in TypeScript is a `Date`, to the millisecond: PostgreSQL keeps microseconds.
+- Arrays with more than one dimension come out as nested arrays, though the generated types say one
+  dimension: PostgreSQL's types do not say how many.

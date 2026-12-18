@@ -1,6 +1,6 @@
 [package]
 name = "pgc"
-version = "1.0.0"
+version = "1.1.0"
 edition = "2024"
 description = "PostgreSQL schemas as code, and typed code from SQL queries"
 
@@ -15,3 +15,6 @@ toml = { version = "1.2.3", default-features = false, features = ["parse", "serd
 [[bin]]
 name = "pgc"
 path = "src/cli/main.rs"
+
+[dev-dependencies]
+similar = "2"
