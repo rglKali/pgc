@@ -137,11 +137,13 @@ checked by the `plpgsql` lint rule: each expression and query goes through the q
 (`query::analyze_with`) with the function's variables in scope, as PostgreSQL has them, and an
 error where a name is both a column and a variable (`variable_conflict = error`). `new` and `old`
 are the rows of each table whose triggers call the function. What pgc cannot infer (the type of a
-function it does not know) is no finding: only what cannot work is. What PostgreSQL would reject
-when creating the function with its body checked (syntax, unknown variables, RAISE counts:
-`Finding::at_create`) is an error in every schema command, and `apply` checks it in the migrations
-it is about to run. What fails only at run time is a lint finding, so that `-- noqa` can overrule
-it. Functions in other languages are out of scope.
+function it does not know) is no finding: only what cannot work is. Findings have a `Severity`: what
+PostgreSQL rejects when it creates the function with its body checked (syntax, unknown variables,
+RAISE counts), what fails every time it runs (a column or field the table does not have, a name
+that is both a column and a variable), and what may fail (a table that does not exist, which the
+function may make). The first two are errors in every schema command, and `apply` checks them in
+the migrations it is about to run, with the schema as it is at each; `-- noqa: plpgsql` allows the
+second. `do` blocks are checked as functions of no arguments. Functions in other languages are out of scope.
 
 ### Safer migrations
 
@@ -157,6 +159,10 @@ Done: the codegen bugs (`?column?`, `int | None | None`, `:one` queries that alw
 the `-- pgc:review` gate, `apply --no-generate` and `CI`, settings flags only where they are used,
 `status` with edited migrations, `--format json`, `pgc check`, the `foreign-key-type` rule, the
 placeholder doc warning, `apply --dry-run --sql`, completions and "did you mean".
+
+From the review of 0.3.1, done: PL/pgSQL that fails every time it runs (a field of `new` the table
+does not have) stops the schema commands too, with `-- noqa: plpgsql` to allow it; `status` shows
+migrations that ran in part and fails on invalid indexes; `do` blocks are checked.
 
 From the review of 0.3.0, done: PL/pgSQL that PostgreSQL would reject at `create` stops the schema
 commands and `apply`; invalid indexes from a failed `concurrently` show in `status` and `drift` and

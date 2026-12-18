@@ -338,6 +338,55 @@ pub fn invalid_indexes(client: &mut Client) -> Result<Vec<String>, String> {
     Ok(rows.iter().map(|row| row.get(0)).collect())
 }
 
+/// What a migration that runs one statement at a time, and is not recorded
+/// as run, did already: the indexes it creates `concurrently` that exist,
+/// and those it drops that are gone. Empty for one that runs in a
+/// transaction, which did all or nothing.
+pub fn partly_run(client: &mut Client, migration: &Migration) -> Vec<String> {
+    use pgc::ast::{ObjectKind, ObjectRef, StatementKind};
+    if !matches!(mode(&migration.source.text), Ok(Mode::Statements(_))) {
+        return vec![];
+    }
+    let Ok(statements) = pgc::parse(&migration.source.text) else { return vec![] };
+    // An invalid index, which a failed build left, is not done.
+    let mut exists = |name: &str| {
+        client
+            .query_one(
+                "select coalesce((select indisvalid from pg_index where indexrelid = to_regclass($1)), \
+                 to_regclass($1) is not null)",
+                &[&name],
+            )
+            .map(|row| row.get::<_, bool>(0))
+            .ok()
+    };
+    let mut done = Vec::new();
+    for statement in &statements {
+        match &statement.kind {
+            StatementKind::CreateIndex(index) if index.concurrently => {
+                let Some(name) = &index.name else { continue };
+                let name = match index.table.schema() {
+                    Some(schema) => format!("{schema}.{}", name.name),
+                    None => name.name.clone(),
+                };
+                if exists(&name) == Some(true) {
+                    done.push(format!("index {name} exists"));
+                }
+            }
+            StatementKind::Drop(drop) if drop.concurrently => {
+                for object in &drop.objects {
+                    if let ObjectRef::Named { kind: ObjectKind::Index, name } = object
+                        && exists(&name.to_string()) == Some(false)
+                    {
+                        done.push(format!("index {name} is gone"));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    done
+}
+
 /// Says what to do about invalid indexes.
 pub fn invalid_message(indexes: &[String]) -> String {
     let list = indexes.join(", ");

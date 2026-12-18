@@ -91,13 +91,18 @@ pub fn lint(sources: &[&str], options: &Options) -> Vec<Result<Vec<Diagnostic>, 
 
 /// Whether the line of a finding says `-- noqa`, for all rules or its own.
 fn suppressed(source: &str, diagnostic: &Diagnostic) -> bool {
-    let start = diagnostic.span.start.min(source.len());
+    noqa(source, diagnostic.span, diagnostic.rule)
+}
+
+/// Whether the line at `span` says `-- noqa`, for all rules or for `rule`.
+pub fn noqa(source: &str, span: Span, rule: &str) -> bool {
+    let start = span.start.min(source.len());
     let line_start = source[..start].rfind('\n').map_or(0, |i| i + 1);
     let line_end = source[start..].find('\n').map_or(source.len(), |i| start + i);
     let line = &source[line_start..line_end];
     let Some(at) = line.find("-- noqa") else { return false };
     match line[at + "-- noqa".len()..].trim_start().strip_prefix(':') {
-        Some(list) => list.split(',').any(|rule| rule.trim() == diagnostic.rule),
+        Some(list) => list.split(',').any(|r| r.trim() == rule),
         None => true,
     }
 }

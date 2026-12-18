@@ -212,12 +212,14 @@ async def get_user(conn: Connection, *, email: str) -> GetUserRow | None: ...
 | Schema | `primary-key`, `foreign-key-index`, `foreign-key-type` |
 | Functions | `plpgsql` |
 
-`plpgsql` reads the body of every PL/pgSQL function and checks its expressions and queries against
+`plpgsql` reads the body of every PL/pgSQL function and `do` block and checks its expressions and queries against
 the schema, as PostgreSQL would when the function runs: `new` and `old` are the rows of the tables
 whose triggers call it. A trigger that sets a renamed column fails `pgc check`, not the first update
-in production. Dynamic SQL (`execute`) is not checked. What PostgreSQL would refuse when it creates the
-function, such as a syntax error, stops every `pgc schema` command, since migrations create functions
-with `check_function_bodies` off.
+in production. Dynamic SQL (`execute`) is not checked. A function that cannot work stops every `pgc
+schema` command, and `apply` checks the migrations it is about to run: what PostgreSQL would refuse
+when it creates the function (migrations create functions with `check_function_bodies` off), and
+what fails every time it runs, such as a field of `new` the table does not have (`-- noqa: plpgsql`
+on the line allows it). A table that does not exist is only a lint finding: the function may make it.
 
 Silence a finding with `-- noqa` or `-- noqa: rule` on its line, or a rule with `[lint] ignore` in
 `pgc.toml`.

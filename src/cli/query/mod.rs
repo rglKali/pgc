@@ -425,9 +425,9 @@ pub fn go(
         return Some(written);
     }
     reporter.info(&format!(
-        "wrote {} queries to {} files in {} (package {package})",
-        analysed.queries.len(),
-        generated.len(),
+        "wrote {} to {} in {} (package {package})",
+        count(analysed.queries.len(), "query", "queries"),
+        count(generated.len(), "file", "files"),
         dir.display()
     ));
     Some(written)
@@ -468,9 +468,9 @@ pub fn py(
         return Some(written);
     }
     reporter.info(&format!(
-        "wrote {} queries to {} files in {}",
-        analysed.queries.len(),
-        generated.len(),
+        "wrote {} to {} in {}",
+        count(analysed.queries.len(), "query", "queries"),
+        count(generated.len(), "file", "files"),
         dir.display()
     ));
     Some(written)
@@ -541,3 +541,8 @@ pub fn new(
 }
 
 pub use source::Kind as QueryKind;
+
+/// `1 query`, `2 queries`.
+fn count(n: usize, one: &str, many: &str) -> String {
+    format!("{n} {}", if n == 1 { one } else { many })
+}

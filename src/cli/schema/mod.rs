@@ -61,22 +61,32 @@ pub fn load(sources: &[Source], verbose: bool, quiet: bool, reporter: &mut Repor
     Some(catalog)
 }
 
-/// Whether the PL/pgSQL functions of the pending migrations are ones
-/// PostgreSQL would create; reports those it would not.
+/// Whether the PL/pgSQL functions and `do` blocks of the pending
+/// migrations can work; reports those that cannot. Each is checked with the
+/// schema as it is once its migration has run.
 fn pending_functions_valid(all: &[Migration], pending: &[&Migration], reporter: &mut Reporter) -> bool {
-    let Some(catalog) = replay(all, reporter) else { return false };
-    let mut parsed = Vec::new();
-    for migration in pending {
-        let Ok(statements) = pgc::parse(&migration.source.text) else { continue };
-        parsed.push((&migration.source, statements));
+    let mut catalog = Catalog::new();
+    let mut valid = true;
+    for migration in all {
+        let Ok(statements) = pgc::parse(&migration.source.text) else { return false };
+        for statement in &statements {
+            let _ = catalog.apply(statement);
+        }
+        if pending.iter().any(|p| std::ptr::eq(*p, migration)) {
+            valid &= functions_valid(&catalog, &[(&migration.source, statements)], reporter);
+        }
     }
-    functions_valid(&catalog, &parsed, reporter)
+    valid
 }
 
-/// Reports what PostgreSQL would reject in PL/pgSQL functions when it
-/// creates them, which migrations do not let it check (`set
-/// check_function_bodies = false`): returns whether there was none.
-/// What fails only when the code runs is for `pgc lint`.
+use pgc::plpgsql::Severity;
+
+/// Reports PL/pgSQL functions that cannot work: what PostgreSQL would
+/// reject when it creates them, which migrations do not let it check (`set
+/// check_function_bodies = false`), and what fails every time it runs, such
+/// as a field of `new` that the table does not have. Returns whether there
+/// was none. What may fail, such as a table that does not exist, is for
+/// `pgc lint`: the function may make it.
 fn functions_valid(
     catalog: &Catalog,
     parsed: &[(&Source, Vec<pgc::ast::Statement>)],
@@ -86,7 +96,15 @@ fn functions_valid(
     for (source, statements) in parsed {
         for statement in statements {
             for finding in pgc::plpgsql::check_in_file(catalog, &source.text, statement) {
-                if finding.at_create {
+                // What fails every time it runs is an error too, unless its
+                // line says `-- noqa: plpgsql`; what PostgreSQL rejects is
+                // one whatever the line says.
+                let error = match finding.severity {
+                    Severity::Rejected => true,
+                    Severity::Fails => !pgc::lint::noqa(&source.text, finding.span, "plpgsql"),
+                    Severity::May => false,
+                };
+                if error {
                     reporter.error_at(source, &finding.message, finding.span);
                     valid = false;
                 }
@@ -649,7 +667,7 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
     let url = config.database_url.as_deref().unwrap_or_default();
     // Everything that can stop apply is checked before it writes a migration:
     // a database that drifted, roles that the server does not have, indexes
-    // a failed `concurrently` left, and functions PostgreSQL would reject.
+    // a failed `concurrently` left, and functions that cannot work.
     let mut checked = None;
     if !dry_run && (generate || plan.changes.statements.is_empty()) {
         let mut state = database_state(config, &migrations, reporter)?;
@@ -663,8 +681,7 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
         }
         let pending: Vec<&Migration> = state.pending.iter().map(|&i| &migrations[i]).collect();
         if !pending_functions_valid(&migrations, &pending, reporter) {
-            reporter
-                .error("stopped: nothing was applied, as a migration has a function PostgreSQL would reject");
+            reporter.error("stopped: nothing was applied, as a migration has a function that cannot work");
             return None;
         }
         let mut statements: Vec<_> = state
@@ -754,7 +771,7 @@ pub fn apply(config: &Config, options: &ApplyOptions, reporter: &mut Reporter) -
     // cannot change. Checked again for --dry-run, and for a new migration.
     let pending: Vec<&Migration> = state.pending.iter().map(|&i| &migrations[i]).collect();
     if !pending_functions_valid(&migrations, &pending, reporter) {
-        reporter.error("stopped: nothing was applied, as a migration has a function PostgreSQL would reject");
+        reporter.error("stopped: nothing was applied, as a migration has a function that cannot work");
         return None;
     }
     if dry_run {
@@ -1504,13 +1521,21 @@ pub fn status(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option
                 );
             }
             if !invalid.is_empty() {
-                reporter.warn(&migrations::invalid_message(&invalid));
+                reporter.error(&migrations::invalid_message(&invalid));
             }
+            let partly: Vec<(usize, Vec<String>)> = state
+                .pending
+                .iter()
+                .map(|&i| (i, migrations::partly_run(&mut state.client, &plan.migrations[i])))
+                .filter(|(_, done)| !done.is_empty())
+                .collect();
             reporter.set(
                 "database",
                 serde_json::json!({
                     "url": migrations::redact(url),
                     "invalid_indexes": invalid,
+                    "partly_run": partly.iter().map(|(i, done)| (plan.migrations[*i].id(), done))
+                        .collect::<std::collections::BTreeMap<_, _>>(),
                     "applied": state.applied,
                     "pending": state.pending.iter().map(|&i| plan.migrations[i].id()).collect::<Vec<_>>(),
                     "edited": state.edited.iter().map(|&i| plan.migrations[i].id()).collect::<Vec<_>>(),
@@ -1528,6 +1553,16 @@ pub fn status(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option
                     let migration = &plan.migrations[i];
                     let mark = if migration.review { "  (waits for a review: -- pgc:review)" } else { "" };
                     line(&mut out, "", &format!("  {}{mark}", migration.id()));
+                    if let Some((_, done)) = partly.iter().find(|(p, _)| *p == i) {
+                        line(
+                            &mut out,
+                            "",
+                            &format!(
+                                "    partly run: {}; with `if not exists` and `if exists`, it runs again",
+                                done.join(", ")
+                            ),
+                        );
+                    }
                 }
             }
         }

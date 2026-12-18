@@ -239,3 +239,25 @@ create trigger t before update on tg.pages for each row execute function tg.f();
         ]
     );
 }
+
+#[test]
+fn plpgsql_checks_do_blocks() {
+    let sql = "create table t (id bigint primary key, email text not null);
+do $$
+declare
+    r record;
+begin
+    for r in select id, emial from t loop
+        update t set email = lower(r.email) where id = r.id;
+    end loop;
+end
+$$;
+do language plpgsql $$ begin update t set email = lower(email); end $$;";
+    assert_eq!(
+        plpgsql(sql),
+        [(
+            "in the do block: column emial does not exist; did you mean email?".to_string(),
+            "emial".to_string()
+        )]
+    );
+}

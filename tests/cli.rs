@@ -626,7 +626,7 @@ fn diff_shows_lock_notes() {
 }
 
 #[test]
-fn functions_postgresql_would_reject_stop_schema_commands() {
+fn functions_that_cannot_work_stop_schema_commands() {
     let schema = "create table t (id bigint primary key);\n\
                   create function f() returns int language plpgsql as $$\nbegin\n    if 1 > then\n        return 1;\n    end if;\n    return 0;\nend\n$$;\n";
     let dir = project("broken-body", &[("db/schema.sql", schema)]);
@@ -637,11 +637,25 @@ fn functions_postgresql_would_reject_stop_schema_commands() {
         assert!(err.contains("in f(): expected an expression, found `then`"), "{err}");
         assert!(err.contains("db/schema.sql:4:12"), "{err}");
     }
-    // What fails only when it runs is for lint.
-    let schema = "create table t (id bigint primary key);\n\
-                  create function f() returns bigint language plpgsql as $$ begin return (select idd from t); end $$;\n";
-    std::fs::write(dir.join("db/schema.sql"), schema).unwrap();
+    // A field of `new` that the table does not have fails every time.
+    let trigger = "create table t (id bigint primary key, username text);\n\
+                   create function f() returns trigger language plpgsql as $$\nbegin\n    new.usernam := 'x';{noqa}\n    return new;\nend\n$$;\n\
+                   create trigger tr before update on t for each row execute function f();\n";
+    std::fs::write(dir.join("db/schema.sql"), trigger.replace("{noqa}", "")).unwrap();
+    let out = pgc_in(&dir, &["schema", "check"]);
+    assert!(!out.status.success());
+    assert!(
+        text(&out.stderr).contains("record new (a row of public.t) has no field usernam"),
+        "{}",
+        text(&out.stderr)
+    );
+    // Unless its line says so.
+    std::fs::write(dir.join("db/schema.sql"), trigger.replace("{noqa}", " -- noqa: plpgsql")).unwrap();
     assert!(pgc_in(&dir, &["schema", "gen", "x"]).status.success());
+    // A table that does not exist may be one the function makes: for lint.
+    let schema = "create function g() returns bigint language plpgsql as $$ begin return (select id from made_here); end $$;\n";
+    std::fs::write(dir.join("db/schema.sql"), schema).unwrap();
+    assert!(pgc_in(&dir, &["schema", "gen", "y"]).status.success());
     std::fs::remove_dir_all(dir).unwrap();
 }
 

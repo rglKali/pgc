@@ -14,10 +14,22 @@ use crate::schema::{Catalog, QualifiedName};
 pub struct Finding {
     pub message: String,
     pub span: Span,
-    /// PostgreSQL rejects the function when it is created with its body
+    pub severity: Severity,
+}
+
+/// How sure it is that a finding is a mistake.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Severity {
+    /// It may fail: a table that does not exist may be one the function
+    /// makes, such as a temporary table.
+    May,
+    /// It fails every time it runs: a column or field that the table does
+    /// not have, a name that is both a column and a variable.
+    Fails,
+    /// PostgreSQL rejects the function when it creates it with its body
     /// checked: bad syntax, an unknown variable, a RAISE with the wrong
-    /// number of values. Other findings fail only when the code runs.
-    pub at_create: bool,
+    /// number of values.
+    Rejected,
 }
 
 /// Checks the body of `function`, a PL/pgSQL function, given as `body`.
@@ -25,7 +37,9 @@ pub struct Finding {
 pub fn check(catalog: &Catalog, function: &CreateFunction, body: &str) -> Vec<Finding> {
     let block = match parse(body) {
         Ok(block) => block,
-        Err(error) => return vec![Finding { message: error.message, span: error.span, at_create: true }],
+        Err(error) => {
+            return vec![Finding { message: error.message, span: error.span, severity: Severity::Rejected }];
+        }
     };
     let trigger = matches!(&function.returns, Some(FunctionReturns::Type(t)) if t.name.name() == "trigger");
     // A trigger function is checked with the rows of each table whose
@@ -181,11 +195,15 @@ struct Checker<'a> {
 
 impl Checker<'_> {
     fn report(&mut self, message: impl Into<String>, span: Span) {
-        self.found.push(Finding { message: message.into(), span, at_create: false });
+        self.found.push(Finding { message: message.into(), span, severity: Severity::May });
+    }
+
+    fn fails(&mut self, message: impl Into<String>, span: Span) {
+        self.found.push(Finding { message: message.into(), span, severity: Severity::Fails });
     }
 
     fn reject(&mut self, message: impl Into<String>, span: Span) {
-        self.found.push(Finding { message: message.into(), span, at_create: true });
+        self.found.push(Finding { message: message.into(), span, severity: Severity::Rejected });
     }
 
     /// Runs `f` in a scope of its own: declarations in it end with it.
@@ -461,7 +479,7 @@ impl Checker<'_> {
             && !fields.iter().any(|c| c.name == *field)
         {
             let hint = crate::suggest::hint(field, fields.iter().map(|c| c.name.as_str()));
-            self.report(format!("record {record} has no field {field}{hint}"), target.span);
+            self.fails(format!("record {record} has no field {field}{hint}"), target.span);
         }
     }
 
@@ -531,12 +549,15 @@ impl Checker<'_> {
             return None;
         }
         let (result, name_errors) = analyze_with(self.catalog, &parsed, &self.scope.variables);
+        // Columns of a query with wrong names would only echo them, as the
+        // fields of a record it fills.
+        let clean = name_errors.is_empty();
         for error in name_errors {
             let span = Span { start: shift(error.span.start), end: shift(error.span.end) };
-            self.report(error.message, span);
+            self.fails(error.message, span);
         }
         match result {
-            Ok(analysis) => Some(analysis.columns),
+            Ok(analysis) => clean.then_some(analysis.columns),
             Err(error) if error.is_inference_gap() => None,
             Err(error) => {
                 let span = Span { start: shift(error.span.start), end: shift(error.span.end) };

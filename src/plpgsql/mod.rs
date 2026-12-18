@@ -11,7 +11,7 @@
 
 mod check;
 
-pub use check::{Finding, check};
+pub use check::{Finding, Severity, check};
 
 use crate::ast::{FunctionBody, Span, StatementKind as SqlStatementKind};
 use crate::lexer::{Token, TokenKind as T, tokenize};
@@ -172,7 +172,8 @@ pub enum LoopKind {
     },
 }
 
-/// Checks the body of a statement that creates a PL/pgSQL function, with
+/// Checks the body of a statement that creates a PL/pgSQL function, or of
+/// a `do` block, with
 /// the spans of the findings in `source`, the text the statement is in,
 /// and their messages naming the function. Other statements have none.
 pub fn check_in_file(
@@ -180,12 +181,27 @@ pub fn check_in_file(
     source: &str,
     statement: &crate::ast::Statement,
 ) -> Vec<Finding> {
-    let SqlStatementKind::CreateFunction(function) = &statement.kind else { return vec![] };
-    let plpgsql = function.language.as_ref().is_some_and(|l| l.name.eq_ignore_ascii_case("plpgsql"));
-    let Some(FunctionBody::Source { definition, .. }) = &function.body else { return vec![] };
-    if !plpgsql {
-        return vec![];
-    }
+    let do_block;
+    let (function, definition, label) = match &statement.kind {
+        SqlStatementKind::CreateFunction(function) => {
+            let plpgsql = function.language.as_ref().is_some_and(|l| l.name.eq_ignore_ascii_case("plpgsql"));
+            let Some(FunctionBody::Source { definition, .. }) = &function.body else { return vec![] };
+            if !plpgsql {
+                return vec![];
+            }
+            (&**function, definition, format!("in {}()", function.name.name()))
+        }
+        // A `do` block is PL/pgSQL unless it says otherwise: a function of
+        // no arguments that returns nothing, run once.
+        SqlStatementKind::Do(block) => {
+            if block.language.as_ref().is_some_and(|l| !l.name.eq_ignore_ascii_case("plpgsql")) {
+                return vec![];
+            }
+            do_block = anonymous_function();
+            (&do_block, &block.body, "in the do block".to_string())
+        }
+        _ => return vec![],
+    };
     // The string token that holds the body, and where each byte of the body
     // is in the file.
     let text = &source[statement.span.start..statement.span.end];
@@ -198,18 +214,41 @@ pub fn check_in_file(
     let offsets = body_offsets(&text[token.span.start..token.span.end], start);
     let end = statement.span.start + token.span.end;
     let at = |offset: usize| offsets.get(offset).copied().unwrap_or(end);
-    let name = function.name.name();
     check(catalog, function, definition)
         .into_iter()
         .map(|finding| Finding {
-            message: format!("in {name}(): {}", finding.message),
+            message: format!("{label}: {}", finding.message),
             span: Span {
                 start: at(finding.span.start),
                 end: at(finding.span.end).max(at(finding.span.start)),
             },
-            at_create: finding.at_create,
+            severity: finding.severity,
         })
         .collect()
+}
+
+/// What a `do` block is checked as.
+fn anonymous_function() -> crate::ast::CreateFunction {
+    crate::ast::CreateFunction {
+        or_replace: false,
+        procedure: false,
+        name: crate::ast::ObjectName(vec![crate::ast::Ident { name: "do".into(), span: Span::default() }]),
+        params: vec![],
+        returns: None,
+        language: None,
+        volatility: None,
+        strict: None,
+        security_definer: None,
+        leakproof: None,
+        window: false,
+        parallel: None,
+        cost: None,
+        rows: None,
+        support: None,
+        transforms: vec![],
+        settings: vec![],
+        body: None,
+    }
 }
 
 /// Where each byte of a string's value is in the file, for a string token

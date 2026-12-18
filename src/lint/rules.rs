@@ -139,7 +139,7 @@ and joins on the foreign key are slow. Create an index that starts with the fore
     },
     Rule {
         name: "plpgsql",
-        summary: "a PL/pgSQL function that cannot work: bad syntax, or names that do not exist",
+        summary: "a PL/pgSQL function or do block that cannot work: bad syntax, or names that do not exist",
         explanation: "PostgreSQL checks only the syntax of a PL/pgSQL function when it is created, and \
 migrations turn even that off (`set check_function_bodies = false`). A column that is renamed or \
 dropped, a field of `new` that the trigger's table does not have, a variable that is also a column, \
@@ -147,8 +147,9 @@ or a RAISE with the wrong number of values fails only when the function runs: in
 first insert or update that fires the trigger. pgc reads the body and checks every expression and \
 query in it against the schema, with the function's variables, and `new` and `old` as the rows of \
 each table whose triggers call it. Dynamic SQL (`execute`) is not checked. Fix the body; if pgc is \
-wrong, end the line in the body with `-- noqa: plpgsql`. What PostgreSQL would refuse when it creates \
-the function, such as bad syntax, also stops the `pgc schema` commands.",
+wrong, end the line in the body with `-- noqa: plpgsql`. Do blocks are checked the same way. What \
+cannot work, such as bad syntax or a field the table does not have, also stops the `pgc schema` \
+commands; a table that does not exist does not, as the function may make it.",
         fixable: false,
     },
 ];
