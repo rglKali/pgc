@@ -672,3 +672,22 @@ fn gen_comes_after_a_migration_ahead_of_the_clock() {
     assert!(dir.join("db/migrations/20990101000001_a.up.sql").exists());
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn new_writes_an_empty_migration_after_the_schema_changes() {
+    let dir =
+        project("schema-new", &[("db/schema.sql", "create table t (id bigint primary key, email text);\n")]);
+    let out = pgc_in(&dir, &["schema", "new", "backfill"]);
+    assert!(!out.status.success());
+    assert!(text(&out.stderr).contains("run `pgc schema gen` first"), "{}", text(&out.stderr));
+    assert!(pgc_in(&dir, &["schema", "gen", "init"]).status.success());
+    let out = pgc_in(&dir, &["schema", "new", "Backfill emails"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    let up = text(&out.stdout).trim().to_string();
+    assert!(up.ends_with("_backfill_emails.up.sql"), "{up}");
+    assert!(dir.join(&up).exists() && dir.join(up.replace(".up.sql", ".down.sql")).exists());
+    std::fs::write(dir.join(&up), "update t set email = lower(email);\n").unwrap();
+    let out = pgc_in(&dir, &["schema", "check"]);
+    assert!(out.status.success(), "{}", text(&out.stderr));
+    std::fs::remove_dir_all(dir).unwrap();
+}

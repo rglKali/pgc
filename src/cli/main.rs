@@ -77,7 +77,18 @@ Manage the schema declaratively.
 The schema files describe the schema as it should be. The migrations are what
 gets a database there: replayed one after the other, they must make exactly the
 schema the files describe. `diff`, `gen` and `check` compare the two without a
-database. `apply`, `status`, `down`, `drift`, `dev` and `squash` connect to one.";
+database. `apply`, `status`, `down`, `drift`, `dev` and `squash` connect to one.
+
+`gen` writes the migrations. Write SQL in one yourself only for:
+  - a change to data, such as filling a new column: `pgc schema new NAME`
+    starts an empty migration for it, after the generated ones;
+  - enum values removed or reordered, which `gen` only warns about: write
+    the new type in a migration from `pgc schema new NAME`, as the warning says;
+  - a decision `gen` leaves to you, with a warning, in the migration it
+    wrote: a renamed column, a type change that is not a plain cast;
+  - the lighter form of a statement on a large table, which the `-- note:`
+    above it gives, such as `create index concurrently`.
+`check` makes sure the migrations still make exactly the schema files.";
 
 const SCHEMA_AFTER_LONG_HELP: &str = "\
 Examples:
@@ -468,6 +479,36 @@ Prints the path of the up file. Writes nothing when there are no changes.")]
         migrations_setting: MigrationsSetting,
         /// A name for the file, such as add_orders. By default, made from the first change.
         name: Option<String>,
+        #[command(flatten)]
+        output: Output,
+    },
+
+    /// Write an empty migration, for a change to data
+    #[command(long_about = "\
+Write an empty migration, for a change to data, which the schema files do not
+describe: filling a new column from old ones, fixing rows before a new
+constraint, the rows of a lookup table. Two files, like those of `pgc schema
+gen`: db/migrations/<version>_<name>.up.sql, to write the change in, and
+<version>_<name>.down.sql, which undoes it if it can.
+
+It is refused while the schema files have changes that no migration makes:
+`pgc schema gen` them first, so that this migration comes after them and sees
+their columns. Changes to the schema belong in the schema files, not here:
+`pgc schema check` fails if the migrations make another schema.
+
+The up file runs in a transaction. Write SQL, or `do` blocks for loops and
+conditions: `pgc schema apply` checks their PL/pgSQL against the schema before
+it runs anything. On a large table, fill it in batches, in migrations of their
+own, to keep each transaction short.
+
+Prints the path of the up file.")]
+    New {
+        #[command(flatten)]
+        schema_setting: SchemaSetting,
+        #[command(flatten)]
+        migrations_setting: MigrationsSetting,
+        /// A name for the file, such as backfill_emails.
+        name: String,
         #[command(flatten)]
         output: Output,
     },
@@ -881,6 +922,7 @@ fn main() -> ExitCode {
         | Command::Schema(
             SchemaCommand::Diff { output, .. }
             | SchemaCommand::Gen { output, .. }
+            | SchemaCommand::New { output, .. }
             | SchemaCommand::Status { output, .. }
             | SchemaCommand::Check { output, .. }
             | SchemaCommand::Drift { output, .. },
@@ -911,6 +953,9 @@ fn main() -> ExitCode {
                     SchemaCommand::Diff { .. } => schema::diff(&config, verbose, &mut reporter),
                     SchemaCommand::Gen { name, .. } => {
                         schema::generate(&config, name.as_deref(), verbose, &mut reporter)
+                    }
+                    SchemaCommand::New { name, .. } => {
+                        schema::new_migration(&config, &name, verbose, &mut reporter)
                     }
                     SchemaCommand::Apply { dry_run, sql, name, no_generate, .. } => {
                         let in_ci =
@@ -1096,6 +1141,7 @@ fn settings(command: &Command, o: &mut Overrides) {
         Command::Schema(command) => match command {
             SchemaCommand::Diff { schema_setting, migrations_setting, .. }
             | SchemaCommand::Gen { schema_setting, migrations_setting, .. }
+            | SchemaCommand::New { schema_setting, migrations_setting, .. }
             | SchemaCommand::Check { schema_setting, migrations_setting, .. } => {
                 schema_setting.set(o);
                 migrations_setting.set(o);

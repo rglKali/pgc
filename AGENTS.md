@@ -145,6 +145,14 @@ function may make). The first two are errors in every schema command, and `apply
 the migrations it is about to run, with the schema as it is at each; `-- noqa: plpgsql` allows the
 second. `do` blocks are checked as functions of no arguments. Functions in other languages are out of scope.
 
+### Hand-written migrations
+
+Done: `pgc schema new NAME` writes an empty migration for a change to data, refused while the
+schema has changes no migration makes. The README's "Writing migrations by hand" says when a
+person writes SQL in a migration: data (`schema new`), decisions `gen` leaves to them (renames,
+enum values removed), and the lighter forms for large tables. Enums stay add-only in `gen`, by
+choice: removing a value is a decision about the rows that hold it.
+
 ### Safer migrations
 
 Done: `schema gen` writes plain, transactional DDL, with a `-- note:` above each statement that
@@ -202,6 +210,7 @@ Not taken:
   differences that are only spelling: views whose tables are not qualified with their schema, the
   `with no data` that pg_dump writes on every materialized view, collations, and comments. Types
   of extensions that pgc does not know are spelled as written. `--accept` records the database as it is.
-- Removing or reordering enum values needs a new type, which pgc leaves to the user, with a warning.
+- Removing or reordering enum values needs a new type, which pgc leaves to the user, with a warning;
+  the README's "Writing migrations by hand" has the SQL.
 - Privileges on the columns of views are not modelled: grant on the whole view. A migration that
   makes an object again restores its grants; one written by hand must do the same.

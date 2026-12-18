@@ -344,7 +344,11 @@ impl Differ<'_> {
                     }
                     if !is_extension {
                         self.warn(format!(
-                            "enum {}: values can only be added; removing or reordering them needs a new type. Write this change by hand.",
+                            "enum {0}: values can only be added; removing or reordering them needs a new type, and a \
+                             decision about the rows that hold a removed value. Write this change by hand, in a \
+                             migration of its own (`pgc schema new NAME`): change those rows, rename {0} out of the way, create it again, convert each \
+                             column with `using column::text::{0}` (dropping its default before and setting it \
+                             after), and drop the old type.",
                             user_type.name
                         ));
                         continue;

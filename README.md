@@ -67,6 +67,7 @@ after the other, they must make exactly the schema the files describe.
 | --- | --- | --- |
 | `pgc schema diff` | Prints the SQL the migrations are missing | no |
 | `pgc schema gen [name]` | Writes it to `db/migrations/<time>_<name>.up.sql`, with a `.down.sql` that undoes it | no |
+| `pgc schema new name` | Writes an empty migration, for a change to data (a backfill, fixing rows, a lookup table) | no |
 | `pgc schema check` | Fails unless the migrations make exactly the schema, and each down file undoes its up file (for CI) | no |
 | `pgc schema show [--sql]` | Summarises the schema, or prints it as one script | no |
 | `pgc schema apply` | Runs the migrations the database has not run (generating one first if needed) | yes |
@@ -111,6 +112,79 @@ pgc schema down --discard   # undo it, and delete its files
 $EDITOR db/schema.sql
 pgc schema apply            # generate it again, and run it
 ```
+
+### Writing migrations by hand
+
+The schema files say what the schema is, and `pgc schema gen` writes the migrations. You write SQL in
+a migration yourself in four cases only, and `pgc schema check` makes sure that the migrations still
+make exactly the schema the files describe, whatever you wrote.
+
+**1. A change to data: `pgc schema new`.** The schema files describe tables, not the rows in them.
+Filling a new column, fixing rows before a new constraint, or the rows of a lookup table go in a
+migration of their own, which `pgc schema new NAME` starts:
+
+```sh
+$EDITOR db/schema.sql            # add the column: email_lower text
+pgc schema gen                   # the migration that adds it
+pgc schema new backfill_email    # an empty migration after it
+$EDITOR db/migrations/*_backfill_email.up.sql
+pgc schema apply                 # runs both, in order
+```
+
+```sql
+-- db/migrations/20261218090001_backfill_email.up.sql
+update users set email_lower = lower(email);
+```
+
+`schema new` refuses while the schema files have changes that no migration makes: generate those
+first, so that the data migration comes after them and sees their columns. A data migration runs in a
+transaction, like the others. Use `do` blocks for loops and conditions: `apply` checks their PL/pgSQL
+against the schema before it runs anything. On a large table, fill it in batches, a migration each,
+to keep transactions short. Its down file can stay empty when the change cannot be undone.
+
+**2. Enum values removed or reordered: `pgc schema new` too.** An enum takes new values with `alter
+type ... add value`, which `gen` writes. It cannot lose values or change their order: that needs a
+new type, and a decision about the rows that hold a removed value, so `gen` writes nothing for it but
+a warning, and `schema check` fails until a migration makes the change. Write it in one:
+
+```sh
+$EDITOR db/schema.sql            # create type mood as enum ('happy', 'ok'): 'sad' is gone
+pgc schema new drop_sad_mood
+```
+
+```sql
+-- db/migrations/20261218090002_drop_sad_mood.up.sql
+update people set mood = 'ok' where mood = 'sad';       -- the rows that hold the removed value
+alter type mood rename to mood_old;
+create type mood as enum ('happy', 'ok');
+alter table people
+    alter column mood drop default,                     -- a default of the old type does not convert
+    alter column mood type mood using mood::text::mood,
+    alter column mood set default 'ok';
+drop type mood_old;
+```
+
+Views and functions that use the type must be dropped before and created again after, and array
+columns convert with `using moods::text[]::mood[]`. `pgc schema check` tells you if the migration
+does not make the schema, and if the down file does not undo it, it gives the SQL that does
+(here, `alter type mood add value 'sad' after 'happy'`). If a value was only renamed, `alter type mood rename value 'sad' to
+'unhappy'` keeps the rows, and `gen` cannot tell a rename from a removal.
+
+**3. A decision `gen` leaves to you: edit what it wrote.** When a change could mean more than one
+thing, or could lose data, `gen` writes what it can with a warning, and the migration waits for a
+review (`-- pgc:review`). Edit it, then delete that line:
+
+- A renamed column looks like a dropped one and a new one. Replace the two with the `rename column`
+  the warning gives, which keeps the data.
+- A type change that is not a plain cast: write the conversion in the `using` clause.
+
+**4. A large table: the lighter form.** `gen` writes the simple statement, and a `-- note:` above
+the ones that block a table that exists for longer than a moment, with the form that does not. On a
+large table, write that form instead: `create index concurrently if not exists` in a migration of its
+own (change only the index in the schema files, generate, and edit the migration), a constraint added
+`not valid` and validated in a later migration, a column filled in batches.
+
+Applied migrations must not change: once a database has run one, fix things in a new migration.
 
 ### Squashing
 
@@ -252,7 +326,8 @@ schemas and partitions. It knows the extensions `pgcrypto`, `uuid-ossp`, `citext
 and `pg_trgm`: their types, functions and operators, in the schema and in queries. Types of other
 extensions are kept as written and passed as text, and their functions need a cast. Statements
 it does not model are listed (`-v`) and ignored, not guessed at. Some changes are left for you to write,
-with a warning that says so: for example, removing values from an enum.
+with a warning that says so: for example, removing values from an enum (see [Writing migrations by
+hand](#writing-migrations-by-hand)).
 
 Roles and databases belong to the server, not to the schema: pgc uses roles by name, in grants and
 policies, and `apply` stops if one does not exist, with the SQL to create it. Owners and `alter

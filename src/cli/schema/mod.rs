@@ -373,6 +373,21 @@ fn undo(current: &Catalog, changes: &Changes) -> Changes {
 
 /// Writes the changes to a new migration, its up and down files, and returns
 /// the path of the up file.
+/// The version of a new migration: the UTC time, or after every migration
+/// there is: two in the same second, as from a script, or one whose version
+/// is ahead of the clock.
+fn next_version(config: &Config) -> String {
+    let mut version = migrations::new_version();
+    let existing = migrations::list(&config.migrations).unwrap_or_default();
+    if let Some(latest) = existing.iter().map(|m| &m.version).max_by(|a, b| migrations::version_order(a, b))
+        && migrations::version_order(latest, &version) != std::cmp::Ordering::Less
+        && let Ok(number) = latest.parse::<u64>()
+    {
+        version = (number + 1).to_string();
+    }
+    version
+}
+
 fn write_migration(
     config: &Config,
     name: Option<&str>,
@@ -388,16 +403,7 @@ fn write_migration(
     std::fs::create_dir_all(&config.migrations)
         .map_err(|e| reporter.error(&format!("{}: {e}", config.migrations.display())))
         .ok()?;
-    let mut version = migrations::new_version();
-    // After every migration there is: two in the same second, as from a
-    // script, or one whose version is ahead of the clock.
-    let existing = migrations::list(&config.migrations).unwrap_or_default();
-    if let Some(latest) = existing.iter().map(|m| &m.version).max_by(|a, b| migrations::version_order(a, b))
-        && migrations::version_order(latest, &version) != std::cmp::Ordering::Less
-        && let Ok(number) = latest.parse::<u64>()
-    {
-        version = (number + 1).to_string();
-    }
+    let version = next_version(config);
     let up = config.migrations.join(format!("{version}_{name}.up.sql"));
     let down = config.migrations.join(format!("{version}_{name}.down.sql"));
     let up_text = migration_text(
@@ -451,6 +457,58 @@ pub fn generate(
         plural(count)
     ));
     Some(format!("{}\n", path.display()))
+}
+
+const NEW_UP: &str = "\
+-- Written by `pgc schema new`, for a change to data: filling a new column, fixing rows
+-- before a constraint, or rows of a lookup table. The schema files do not describe data.
+-- A change to the schema belongs in the schema files: `pgc schema gen` writes its migration.
+-- The file runs in a transaction. `pgc schema apply` checks its `do` blocks as PL/pgSQL.
+
+";
+
+const NEW_DOWN: &str = "\
+-- Undoes the up file, for `pgc schema down`. If the change to data cannot be undone,
+-- leave this as it is: `pgc schema down` then runs nothing for it.
+";
+
+/// Writes an empty migration, for changes to data.
+pub fn new_migration(config: &Config, name: &str, verbose: bool, reporter: &mut Reporter) -> Option<String> {
+    let plan = plan(config, verbose, reporter)?;
+    reporter.set("file", None::<String>);
+    let count = statement_count(&plan.changes);
+    if count > 0 {
+        reporter.error(&format!(
+            "the schema in {} has {count} change{} that no migration makes: run `pgc schema gen` first, so \
+             that this migration comes after {} and sees the schema {} make{}",
+            config.schema.display(),
+            plural(count),
+            if count == 1 { "it" } else { "them" },
+            if count == 1 { "it" } else { "they" },
+            if count == 1 { "s" } else { "" },
+        ));
+        return None;
+    }
+    let name = migrations::slug(name);
+    if name.is_empty() {
+        reporter.error("the name has no letters or digits: give one such as backfill_emails");
+        return None;
+    }
+    std::fs::create_dir_all(&config.migrations)
+        .map_err(|e| reporter.error(&format!("{}: {e}", config.migrations.display())))
+        .ok()?;
+    let version = next_version(config);
+    let up = config.migrations.join(format!("{version}_{name}.up.sql"));
+    let down = config.migrations.join(format!("{version}_{name}.down.sql"));
+    for (path, text) in [(&up, NEW_UP), (&down, NEW_DOWN)] {
+        std::fs::write(path, text).map_err(|e| reporter.error(&format!("{}: {e}", path.display()))).ok()?;
+    }
+    reporter.set("file", up.display().to_string());
+    reporter.info(&format!(
+        "created {}: write the change to data in it, then run `pgc schema apply`",
+        up.display()
+    ));
+    Some(format!("{}\n", up.display()))
 }
 
 /// Checks, in the model, that each down file undoes its up file.
