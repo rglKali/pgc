@@ -190,6 +190,21 @@ fn plpgsql_that_cannot_work() {
             "r.nam",
         ),
         (
+            "create function f() returns void language plpgsql as $$\n#variable_conflict use_columns\nbegin end $$;",
+            "in f(): #variable_conflict is error, use_variable or use_column",
+            "#variable_conflict use_columns",
+        ),
+        (
+            "create function f() returns void language plpgsql as $$ #strict on begin end $$;",
+            "in f(): unknown directive #strict: PL/pgSQL has #variable_conflict, #print_strict_params and #option",
+            "#strict",
+        ),
+        (
+            "create function f() returns text language plpgsql as $$ #variable_conflict error\n declare name text; begin select name into name from accounts; return name; end $$;",
+            "in f(): name is ambiguous: it is both a column and a variable; qualify the column with its table, or rename the variable",
+            "name",
+        ),
+        (
             "create function f() returns void language plpgsql as 'begin delete from acounts where name = ''x''; end';",
             "in f(): relation acounts does not exist; did you mean accounts?",
             "acounts",

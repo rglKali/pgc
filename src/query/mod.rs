@@ -102,6 +102,19 @@ pub struct Variables {
     /// Tables known by name only in the function: the transition tables of
     /// triggers (`referencing new table as inserted`).
     pub tables: Vec<(String, Vec<Column>)>,
+    /// What a name that is both a column and a variable means.
+    pub conflict: Conflict,
+}
+
+/// `#variable_conflict` in a PL/pgSQL body: what a name that is both a
+/// column and a variable means.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum Conflict {
+    /// It is an error, as PostgreSQL has it by default.
+    #[default]
+    Error,
+    UseVariable,
+    UseColumn,
 }
 
 #[derive(Debug, Clone)]
@@ -1167,7 +1180,15 @@ impl<'a> Analyzer<'a> {
                         .filter_map(|r| r.columns.iter().find(|c| c.name == column))
                         .collect();
                     if !found.is_empty() {
-                        self.not_a_variable(column, span)?;
+                        match self.variables.map(|v| v.conflict).unwrap_or_default() {
+                            Conflict::Error => self.not_a_variable(column, span)?,
+                            Conflict::UseColumn => {}
+                            Conflict::UseVariable => {
+                                if let Some(variable) = self.variable(column) {
+                                    return Ok(Typed { ty: variable.ty.clone(), nullable: true });
+                                }
+                            }
+                        }
                     }
                     match found[..] {
                         [] => {}

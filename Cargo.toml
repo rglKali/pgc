@@ -1,6 +1,6 @@
 [package]
 name = "pgc"
-version = "0.3.2"
+version = "1.0.0"
 edition = "2024"
 description = "PostgreSQL schemas as code, and typed code from SQL queries"
 

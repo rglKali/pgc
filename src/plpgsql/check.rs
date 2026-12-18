@@ -51,6 +51,7 @@ pub fn check(catalog: &Catalog, function: &CreateFunction, body: &str) -> Vec<Fi
     for table in runs {
         let name = table.as_ref().map(|t| t.name.clone());
         let mut scope = function_scope(catalog, function, trigger, table.as_ref().map(|t| t.columns.clone()));
+        scope.variables.conflict = block.conflict;
         if let Some(table) = table {
             scope.variables.tables =
                 table.transition.iter().map(|n| (n.clone(), table.columns.clone())).collect();

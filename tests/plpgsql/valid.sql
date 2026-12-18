@@ -8,6 +8,7 @@ create table accounts (
     updated_at timestamptz not null default now()
 );
 create table audit (id bigint generated always as identity primary key, what text not null, n int);
+create table directives_t (name text);
 
 create function everything(p_id bigint, inout total numeric, out label text, variadic extra text[])
 language plpgsql as $body$
@@ -123,3 +124,21 @@ $$;
 
 create function sq(x int) returns int language plpgsql immutable as 'begin return x * x; end';
 create function quoted() returns text language plpgsql as 'begin return ''it''''s''; end';
+
+-- Directives at the top of a body.
+create function directives_use_column(name text) returns text language plpgsql as $$
+#variable_conflict use_column
+#print_strict_params on
+declare
+    found text;
+begin
+    select name into found from directives_t where name = directives_use_column.name;
+    return found;
+end $$;
+
+create function directives_use_variable(name text) returns bigint language plpgsql as $$
+-- a comment first
+#variable_conflict use_variable
+begin
+    return (select count(*) from directives_t where directives_t.name = name);
+end $$;

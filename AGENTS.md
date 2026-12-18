@@ -168,6 +168,15 @@ the `-- pgc:review` gate, `apply --no-generate` and `CI`, settings flags only wh
 `status` with edited migrations, `--format json`, `pgc check`, the `foreign-key-type` rule, the
 placeholder doc warning, `apply --dry-run --sql`, completions and "did you mean".
 
+From the review of 0.3.2, before 1.0, done: `#variable_conflict`, `#print_strict_params` and
+`#option` at the top of a body (`#variable_conflict` decides what an ambiguous name means); the
+release pin (`pgc = "1.0"` in pgc.toml, `config::RELEASE`), with the release in the first line of
+generated files; `pgc.meta`, the format of pgc's own tables (`migrations::FORMAT`), checked on
+connect; the README's "Stability", which says what 1.x keeps. Keep to it: generated code, `fmt`
+output and generated SQL change only in a minor release; JSON fields are only added; flags and
+`pgc.toml` keys are deprecated, not removed, until 2.0. A change to pgc's tables raises `FORMAT`
+and upgrades them on connect.
+
 From the review of 0.3.1, done: PL/pgSQL that fails every time it runs (a field of `new` the table
 does not have) stops the schema commands too, with `-- noqa: plpgsql` to allow it; `status` shows
 migrations that ran in part and fails on invalid indexes; `do` blocks are checked.
@@ -197,6 +206,8 @@ Not taken:
   `query::extension_binary`.
 - **PostgreSQL versions**: pgc follows PostgreSQL 18. Later: a target version, for syntax and for
   what migrations may use.
+- A lint rule for writes (`insert`, `update`, `delete`) in `stable` or `immutable` functions,
+  which PostgreSQL allows to be created and refuses when they run.
 - **Safer migrations**, the rest: `pgc lint` rules for hand-written migrations, with the same
   checks as the notes of `schema gen` (`src/schema/locks.rs`).
 

@@ -67,9 +67,22 @@ takes only the flags it uses: --db only on those that connect.
 
 Output that commands produce, such as SQL, goes to standard output. Errors,
 warnings and progress go to standard error. The exit status is 0 on success
-and 1 on any error. For programs, `pgc check`, `query check`, `lint` and
-`schema diff`, `gen`, `check`, `status` and `drift` take --format json: one
-JSON object on standard output, with every message in it.";
+and 1 on any error. For programs, `pgc check`, `query check`, `lint`, `fmt`
+and `schema diff`, `gen`, `check`, `status` and `drift` take --format json: one
+JSON object on standard output, with every message in it.
+
+Stability: pgc follows semantic versioning. In 1.x,
+  - generated code, `pgc fmt` output and the SQL `schema gen` writes change
+    only in a minor release (1.1, 1.2), never in a patch; `pgc = \"1.0\"` in
+    pgc.toml pins the release a project uses;
+  - JSON output only gains fields: none is renamed, removed or changes type;
+  - commands, flags, PGC_* variables, pgc.toml keys and exit codes stay; what
+    goes is deprecated with a warning first, and removed only in 2.0;
+  - migration files, `-- pgc:review`, `-- noqa` and query annotations keep
+    their meaning;
+  - pgc's tables in the database carry their format in pgc.meta: a newer pgc
+    upgrades them, and an older one refuses them.
+The wording of messages may change: programs read --format json.";
 
 const SCHEMA_LONG_ABOUT: &str = "\
 Manage the schema declaratively.
@@ -237,7 +250,8 @@ impl QueriesSetting {
 #[derive(Args)]
 struct Output {
     /// text for people, or json for programs: one object with `ok`, the
-    /// result and every message, with its file, line and column.
+    /// result and every message, with its file, line and column. In 1.x its
+    /// fields are only added to, never renamed or removed.
     #[arg(long, value_enum, default_value = "text", value_name = "FORMAT")]
     format: Format,
 }
@@ -254,7 +268,11 @@ enum Command {
     #[command(long_about = "\
 Set up a project in the current directory: a commented pgc.toml, an empty
 db/schema.sql, and the db/migrations/ and db/queries/ directories, or the
-paths the settings name instead. Existing files are kept.")]
+paths the settings name instead. Existing files are kept.
+
+pgc.toml pins this release of pgc (`pgc = \"1.0\"`): other releases refuse to
+run in the project, so that everyone generates the same code. To upgrade,
+change the pin, regenerate the code, and commit both together.")]
     Init {
         #[command(flatten)]
         schema_setting: SchemaSetting,

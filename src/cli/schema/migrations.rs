@@ -199,7 +199,46 @@ pub fn redact(url: &str) -> String {
 }
 
 pub fn connect(url: &str) -> Result<Client, String> {
-    Client::connect(url, NoTls).map_err(|e| format!("cannot connect to {}: {}", redact(url), error_text(&e)))
+    let mut client = Client::connect(url, NoTls)
+        .map_err(|e| format!("cannot connect to {}: {}", redact(url), error_text(&e)))?;
+    check_format(&mut client, url)?;
+    Ok(client)
+}
+
+/// The layout of pgc's own tables (`pgc.migrations`, `pgc.snapshots`),
+/// recorded in `pgc.meta`. A release that changes them raises it, and
+/// changes the tables of a database the first time it connects.
+const FORMAT: i32 = 1;
+
+/// `pgc.meta`, with the format, made with pgc's other tables.
+const CREATE_META: &str = "CREATE TABLE IF NOT EXISTS pgc.meta (
+    one boolean PRIMARY KEY DEFAULT true CHECK (one),
+    format integer NOT NULL
+);
+INSERT INTO pgc.meta (format) VALUES (1) ON CONFLICT DO NOTHING";
+
+/// Refuses a database whose pgc tables a newer pgc made, in a layout this
+/// one does not know. A database without `pgc.meta` has none yet, or has
+/// them from before 1.0, in the layout of format 1.
+fn check_format(client: &mut Client, url: &str) -> Result<(), String> {
+    let row =
+        client.query_one("SELECT to_regclass('pgc.meta') IS NOT NULL", &[]).map_err(|e| error_text(&e))?;
+    if !row.get::<_, bool>(0) {
+        return Ok(());
+    }
+    let format: i32 = client
+        .query_opt("SELECT format FROM pgc.meta", &[])
+        .map_err(|e| error_text(&e))?
+        .map_or(FORMAT, |row| row.get(0));
+    if format > FORMAT {
+        return Err(format!(
+            "{}: its pgc tables have format {format}, from a newer pgc than this one ({}), which knows \
+             format {FORMAT}: install the pgc the project pins in pgc.toml",
+            redact(url),
+            env!("CARGO_PKG_VERSION")
+        ));
+    }
+    Ok(())
 }
 
 /// Connects to the database, and creates it first if it does not exist:
@@ -207,7 +246,10 @@ pub fn connect(url: &str) -> Result<Client, String> {
 pub fn connect_or_create(url: &str) -> Result<(Client, bool), String> {
     let failed = |e: &postgres::Error| format!("cannot connect to {}: {}", redact(url), error_text(e));
     let error = match Client::connect(url, NoTls) {
-        Ok(client) => return Ok((client, false)),
+        Ok(mut client) => {
+            check_format(&mut client, url)?;
+            return Ok((client, false));
+        }
         Err(error) => error,
     };
     if error.code() != Some(&postgres::error::SqlState::INVALID_CATALOG_NAME) {
@@ -438,6 +480,7 @@ pub fn save_snapshot(client: &mut Client, kind: &str, snapshot: &Snapshot) -> Re
              )",
         )
         .map_err(|e| error_text(&e))?;
+    client.batch_execute(CREATE_META).map_err(|e| error_text(&e))?;
     client
         .execute(
             "INSERT INTO pgc.snapshots (kind, dump, schema) VALUES ($1, $2, $3)
@@ -543,6 +586,7 @@ fn execute(
     let fail = |e: postgres::Error| (error_text(&e), at(&e, 0));
     let mode = mode(text).map_err(|(message, span)| (message, Some(span.start)))?;
     client.batch_execute(CREATE_TABLE).map_err(fail)?;
+    client.batch_execute(CREATE_META).map_err(fail)?;
     // Unqualified names mean `public`, as when pgc reads the files, whatever
     // the user's own search path.
     client.batch_execute("SET search_path = public").map_err(fail)?;

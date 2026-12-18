@@ -7,10 +7,17 @@ use serde::Deserialize;
 
 pub const FILE_NAME: &str = "pgc.toml";
 
+/// This pgc's release, major.minor: what `pgc = "1.0"` in pgc.toml pins.
+/// Generated code and formatting change only from one release to another,
+/// never in a patch.
+pub const RELEASE: &str = concat!(env!("CARGO_PKG_VERSION_MAJOR"), ".", env!("CARGO_PKG_VERSION_MINOR"));
+
 /// The contents of `pgc.toml`. Paths are relative to the file.
 #[derive(Deserialize, Default)]
 #[serde(deny_unknown_fields)]
 struct File {
+    /// The pgc release the project uses.
+    pgc: Option<String>,
     #[serde(default)]
     schema: SchemaFile,
     #[serde(default)]
@@ -125,6 +132,9 @@ impl Config {
             }
             None => File::default(),
         };
+        if let (Some(pin), Some(path)) = (&file.pgc, &path) {
+            check_release(pin, path)?;
+        }
         // Paths in the file are relative to it; paths from flags and the
         // environment to the current directory.
         let base = path.as_deref().and_then(Path::parent).map(Path::to_path_buf).unwrap_or_default();
@@ -177,9 +187,53 @@ impl Config {
     }
 }
 
+/// Refuses to run with a release of pgc other than the one the project pins:
+/// two people on different releases would generate different code, and undo
+/// each other's files.
+fn check_release(pin: &str, path: &Path) -> Result<(), String> {
+    let shape = |text: &str| {
+        let parts: Vec<&str> = text.split('.').collect();
+        parts.len() == 2 && parts.iter().all(|p| !p.is_empty() && p.bytes().all(|b| b.is_ascii_digit()))
+    };
+    if !shape(pin) {
+        return Err(format!(
+            "{}: pgc is the release the project uses, major.minor such as \"{RELEASE}\", not {pin:?}",
+            path.display()
+        ));
+    }
+    if pin == RELEASE {
+        return Ok(());
+    }
+    let number = |text: &str| -> Vec<u64> { text.split('.').map(|p| p.parse().unwrap_or(0)).collect() };
+    let version = env!("CARGO_PKG_VERSION");
+    Err(if number(pin) > number(RELEASE) {
+        format!(
+            "{} pins pgc {pin}, and this is pgc {version}: install pgc {pin}, as the rest of the project has",
+            path.display()
+        )
+    } else {
+        format!(
+            "{} pins pgc {pin}, and this is pgc {version}. Install pgc {pin}; or move the project to \
+             {RELEASE}: set pgc = \"{RELEASE}\" in it, run `pgc query go` or `pgc query py` to regenerate \
+             the code, and commit both together",
+            path.display()
+        )
+    })
+}
+
 /// The `pgc.toml` that `pgc init` writes.
-pub const TEMPLATE: &str = r#"# pgc settings. Paths are relative to this file. Every setting can also be
+pub const TEMPLATE: &str = concat!(
+    r#"# pgc settings. Paths are relative to this file. Every setting can also be
 # given with a flag or a PGC_* environment variable (see `pgc --help`).
+
+# The pgc release the project uses: generated code and formatting change only
+# from one release to the next, so other releases refuse to run. To upgrade,
+# change it, regenerate the code, and commit both.
+pgc = ""#,
+    env!("CARGO_PKG_VERSION_MAJOR"),
+    ".",
+    env!("CARGO_PKG_VERSION_MINOR"),
+    r#""
 
 [schema]
 # The schema as it should be: a SQL file, or a directory of them read in name
@@ -217,4 +271,5 @@ keywords = "lower"
 [lint]
 # Rules `pgc lint` does not check; `pgc lint --rules` lists them.
 ignore = []
-"#;
+"#
+);

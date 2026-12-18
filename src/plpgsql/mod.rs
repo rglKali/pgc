@@ -15,6 +15,7 @@ pub use check::{Finding, Severity, check};
 
 use crate::ast::{FunctionBody, Span, StatementKind as SqlStatementKind};
 use crate::lexer::{Token, TokenKind as T, tokenize};
+use crate::query::Conflict;
 
 /// What is wrong in a body, and where: `span` is relative to the body.
 #[derive(Debug, Clone, PartialEq)]
@@ -34,6 +35,9 @@ pub struct Name {
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Block {
+    /// `#variable_conflict`, given at the top of the body; the default in
+    /// inner blocks, where it cannot be.
+    pub conflict: Conflict,
     pub label: Option<String>,
     pub declarations: Vec<Declaration>,
     pub body: Vec<Statement>,
@@ -273,19 +277,83 @@ fn body_offsets(raw: &str, start: usize) -> Vec<usize> {
 
 /// Reads a function body.
 pub fn parse(body: &str) -> Result<Block> {
-    let tokens = tokenize(body)
+    let (blanked, conflict) = directives(body)?;
+    let tokens = tokenize(&blanked)
         .map_err(|e| SyntaxError { message: e.message, span: Span { start: e.offset, end: e.offset } })?;
     let mut parser = Parser { source: body, tokens, pos: 0 };
     let label = parser.label()?;
     if !parser.is("declare") && !parser.is("begin") {
         return parser.unexpected("BEGIN");
     }
-    let block = parser.block(label)?;
+    let mut block = parser.block(label)?;
+    block.conflict = conflict;
     parser.eat_token(T::Semicolon);
     if !parser.at(T::Eof) {
         return parser.unexpected("the end of the body");
     }
     Ok(block)
+}
+
+/// Reads the directives at the top of a body (`#variable_conflict
+/// use_column`, `#print_strict_params on`, `#option dump`), and gives the
+/// body with them blanked out, so that offsets stay the same.
+fn directives(body: &str) -> Result<(String, Conflict)> {
+    let mut blanked = body.to_string();
+    let mut conflict = Conflict::default();
+    let bytes = body.as_bytes();
+    let mut i = 0;
+    let word = |from: usize| {
+        let start = (from..bytes.len()).find(|&j| !bytes[j].is_ascii_whitespace()).unwrap_or(bytes.len());
+        let end = (start..bytes.len())
+            .find(|&j| !(bytes[j].is_ascii_alphanumeric() || bytes[j] == b'_'))
+            .unwrap_or(bytes.len());
+        (start, end)
+    };
+    loop {
+        while i < bytes.len() && bytes[i].is_ascii_whitespace() {
+            i += 1;
+        }
+        if body[i..].starts_with("--") {
+            i = body[i..].find('\n').map_or(bytes.len(), |n| i + n);
+            continue;
+        }
+        if body[i..].starts_with("/*") {
+            i = body[i..].find("*/").map_or(bytes.len(), |n| i + n + 2);
+            continue;
+        }
+        if i >= bytes.len() || bytes[i] != b'#' {
+            break;
+        }
+        let (name_start, name_end) = word(i + 1);
+        let (value_start, value_end) = word(name_end);
+        let span = |start, end| Span { start, end };
+        let name = body[name_start..name_end].to_ascii_lowercase();
+        let value = body[value_start..value_end].to_ascii_lowercase();
+        let bad = |message: String| Err(SyntaxError { message, span: span(i, value_end.max(name_end)) });
+        match (name.as_str(), value.as_str()) {
+            ("variable_conflict", "error") => conflict = Conflict::Error,
+            ("variable_conflict", "use_variable") => conflict = Conflict::UseVariable,
+            ("variable_conflict", "use_column") => conflict = Conflict::UseColumn,
+            ("variable_conflict", _) => {
+                return bad("#variable_conflict is error, use_variable or use_column".into());
+            }
+            ("print_strict_params", "on" | "off") | ("option", "dump") => {}
+            ("print_strict_params", _) => return bad("#print_strict_params is on or off".into()),
+            ("option", _) => return bad("#option takes dump".into()),
+            _ => {
+                return Err(SyntaxError {
+                    message: format!(
+                        "unknown directive #{name}: PL/pgSQL has #variable_conflict, #print_strict_params \
+                         and #option"
+                    ),
+                    span: span(i, name_end),
+                });
+            }
+        }
+        blanked.replace_range(i..value_end, &" ".repeat(value_end - i));
+        i = value_end;
+    }
+    Ok((blanked, conflict))
 }
 
 struct Parser<'a> {
@@ -492,7 +560,7 @@ impl Parser<'_> {
         }
         self.expect("end")?;
         self.end_label();
-        Ok(Block { label, declarations, body, handlers })
+        Ok(Block { conflict: Conflict::default(), label, declarations, body, handlers })
     }
 
     fn declaration(&mut self) -> Result<Declaration> {
