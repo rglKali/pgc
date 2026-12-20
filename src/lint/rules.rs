@@ -134,7 +134,9 @@ column the type of the key it references.",
         summary: "a foreign key whose columns no index starts with",
         explanation: "PostgreSQL indexes the referenced key, but not the referencing columns. Without an \
 index on them, deleting or updating a referenced row scans the whole referencing table, under lock, \
-and joins on the foreign key are slow. Create an index that starts with the foreign key's columns.",
+and joins on the foreign key are slow. Create an index that starts with the foreign key's columns. A partial index does not count, \
+unless its only condition is that those columns are not null: the check PostgreSQL runs cannot use \
+one with any other condition.",
         fixable: false,
     },
     Rule {
@@ -525,6 +527,7 @@ impl<'a> Linter<'a> {
         let by_index = self.catalog.schemas.get(&found.name.schema).is_some_and(|schema| {
             schema.indexes.values().any(|index| {
                 index.table == found.name
+                    && index.definition.filter.as_ref().is_none_or(|filter| not_null_only(filter, &wanted))
                     && starts_with(
                         index
                             .definition
@@ -547,6 +550,20 @@ impl<'a> Linter<'a> {
             );
             self.report("foreign-key-index", message, span, vec![]);
         }
+    }
+}
+
+/// Whether a partial index's condition is only `col is not null` on the
+/// foreign key's columns, joined with `and`. The check PostgreSQL runs on a
+/// delete looks for `col = $1`, which proves such a condition, and can use
+/// the index; it proves no other, and scans the table.
+fn not_null_only(filter: &Expr, columns: &HashSet<&str>) -> bool {
+    match &filter.kind {
+        ExprKind::And(left, right) => not_null_only(left, columns) && not_null_only(right, columns),
+        ExprKind::Is { expr, test: IsTest::Null, negated: true } => {
+            matches!(&expr.kind, ExprKind::Column(name) if columns.contains(name.name()))
+        }
+        _ => false,
     }
 }
 

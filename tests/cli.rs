@@ -829,3 +829,19 @@ fn skill_is_written_and_kept_up_to_date() {
     assert_eq!(std::fs::read_to_string(dir.join("AGENTS.md")).unwrap(), skill);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn nullability_marks_are_not_sent() {
+    let query = "-- name: Totals :one\n\
+                 with c as (select count(*) as \"k!\" from people)\n\
+                 select k, max(name) as \"top?\" from c, people group by k;\n";
+    let dir = project("marks", &[("db/schema.sql", SCHEMA), ("db/queries/totals.sql", query)]);
+    for (language, file) in [("go", "db/totals.go"), ("py", "db/totals.py"), ("ts", "db/totals.ts")] {
+        let output = pgc_in(&dir, &["query", language]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let code = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(code.contains(r#"count(*) as "k" from people"#), "{code}");
+        assert!(code.contains(r#"max(name) as "top" from"#), "{code}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
+}

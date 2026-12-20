@@ -239,7 +239,7 @@ Set up a project in the current directory: a commented pgc.toml, an empty
 db/schema.sql, and the db/migrations/ and db/queries/ directories, or the
 paths the settings name instead. Existing files are kept.
 
-pgc.toml pins this release of pgc (`pgc = \"1.2\"`): other releases refuse to
+pgc.toml pins this release of pgc (`pgc = \"1.3\"`): other releases refuse to
 run in the project, so that everyone generates the same code. To upgrade,
 change the pin, regenerate the code, and commit both together.")]
     Init {

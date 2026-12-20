@@ -124,13 +124,20 @@ bodies checked, so that it holds only what PostgreSQL accepts.
 - Rust 2024, `rustfmt.toml` (width 110). No warnings from clippy.
 - Comments and messages in plain English: short sentences, saying why rather than what.
 - Commit messages: a short summary line, then what changed and why.
+- [CHANGELOG.md](CHANGELOG.md) gets an entry under "Unreleased" for each change a user can see:
+  what was wrong and what pgc does now, and under "Upgrading" what a project must do. A release
+  turns "Unreleased" into its version and date.
+- A release: the version in `Cargo.toml` and the pins in the docs, "Unreleased" in the changelog
+  made the version, a commit, then a tag `vX.Y.Z` pushed. `.github/workflows/release.yml` runs the
+  checks, builds the binaries and publishes the release, with the changelog's section as notes; it
+  refuses a tag that is not the version in `Cargo.toml`.
 
 ## Stability
 
 From 1.0, the README's "Stability" promises what 1.x keeps. Keep to it:
 
 - Generated code, `fmt` output, the SQL `schema gen` writes and the skill's text change only in a
-  minor release, never in a patch: a project's pin (`pgc = "1.2"` in pgc.toml, `config::RELEASE`)
+  minor release, never in a patch: a project's pin (`pgc = "1.3"` in pgc.toml, `config::RELEASE`)
   runs with every patch of its release, and `pgc check` must still pass after one.
 - JSON output only gains fields.
 - Commands, flags, `PGC_*` variables, `pgc.toml` keys and exit codes stay until 2.0: what goes is

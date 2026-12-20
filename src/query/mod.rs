@@ -26,6 +26,7 @@
 //! assert!(!analysis.columns[0].nullable && analysis.columns[1].nullable);
 //! ```
 
+mod builtin_functions;
 mod functions;
 mod types;
 
@@ -80,6 +81,10 @@ pub struct Analysis {
     /// `GROUP BY`, a `SELECT` without `FROM`, or an `INSERT` of one row
     /// that no conflict can skip.
     pub one_row: bool,
+    /// Where the `!` and `?` that end aliases are, as offsets in the
+    /// statement's text. They are for pgc: the SQL sent goes without them,
+    /// so that PostgreSQL names the columns as pgc does.
+    pub marks: Vec<usize>,
 }
 
 /// Why a query could not be analysed, and where in it.
@@ -156,6 +161,7 @@ pub fn analyze_with(
         params: vec![],
         columns,
         one_row: one_row(statement),
+        marks: vec![],
     });
     (result, analyzer.name_errors.into_inner())
 }
@@ -214,7 +220,7 @@ pub fn analyze(catalog: &Catalog, statement: &Statement) -> Result<Analysis, Err
             ..column
         })
         .collect();
-    Ok(Analysis { params, columns, one_row: one_row(statement) })
+    Ok(Analysis { params, columns, one_row: one_row(statement), marks: analyzer.marked_aliases })
 }
 
 fn one_row(statement: &Statement) -> bool {
@@ -347,6 +353,8 @@ struct Analyzer<'a> {
     /// In PL/pgSQL, names that do not exist or are ambiguous: the analysis
     /// goes on, to find them all.
     name_errors: std::cell::RefCell<Vec<Error>>,
+    /// The ends of the aliases that end in `!` or `?`.
+    marked_aliases: Vec<usize>,
 }
 
 fn error<T>(message: impl Into<String>, span: Span) -> R<T> {
@@ -392,6 +400,7 @@ impl<'a> Analyzer<'a> {
             outputs: Vec::new(),
             variables: None,
             name_errors: Default::default(),
+            marked_aliases: Vec::new(),
         }
     }
 
@@ -680,6 +689,11 @@ impl<'a> Analyzer<'a> {
                     let typed = self.expr(&item.expr, hint)?;
                     // `!` or `?` at the end of an alias says whether the
                     // column may be NULL; PostgreSQL's own `?column?` does not.
+                    if let Some(alias) = &item.alias
+                        && (alias.name.ends_with('!') || alias.name.ends_with('?'))
+                    {
+                        self.marked_aliases.push(alias.span.end);
+                    }
                     let (name, nullable) = match &item.alias {
                         Some(alias) => match (alias.name.strip_suffix('!'), alias.name.strip_suffix('?')) {
                             (Some(name), _) => (name.to_string(), false),
@@ -1526,7 +1540,11 @@ impl<'a> Analyzer<'a> {
                 let ty = types::resolve(self.catalog, data_type);
                 let name = hint.and_then(|h| h.name.clone()).or_else(|| column_name(inner));
                 let inner_hint = Hint { ty: ty.clone(), name, nullable: hint.is_some_and(|h| h.nullable) };
-                let inner = self.expr(inner, Some(&inner_hint))?;
+                let inner = match &inner.kind {
+                    // The cast says what a function pgc does not know returns.
+                    ExprKind::Function(call) => self.function(call, inner.span, Some(&inner_hint), true)?,
+                    _ => self.expr(inner, Some(&inner_hint))?,
+                };
                 typed(ty, inner.nullable)
             }
             ExprKind::Collate { expr: inner, .. } => self.expr(inner, hint),
@@ -1558,7 +1576,7 @@ impl<'a> Analyzer<'a> {
                     branches.iter().map(|b| &b.then).chain(otherwise.as_deref()).collect();
                 self.common(&results, hint, otherwise.is_none())
             }
-            ExprKind::Function(call) => self.function(call, span, hint),
+            ExprKind::Function(call) => self.function(call, span, hint, false),
             ExprKind::Coalesce(items) => {
                 for item in items {
                     self.null_allowed(item);
@@ -1713,7 +1731,9 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn function(&mut self, call: &FunctionCall, span: Span, hint: Option<&Hint>) -> R<Typed> {
+    /// `cast` is true for a function directly under a cast, whose type the
+    /// cast gives when pgc does not know the function.
+    fn function(&mut self, call: &FunctionCall, span: Span, hint: Option<&Hint>, cast: bool) -> R<Typed> {
         if let Some(function) = self.user_function(call) {
             use crate::ast::FunctionReturns;
             let params: Vec<(Type, Option<String>)> = function
@@ -1778,8 +1798,27 @@ impl<'a> Analyzer<'a> {
             }
             return Ok(result);
         }
+        // A function of an extension pgc does not know has any name.
+        let other_extension =
+            self.catalog.extensions.keys().any(|e| crate::schema::extensions::known(e).is_none());
+        if !builtin_functions::exists(&name) && !other_extension {
+            return error(
+                format!(
+                    "function {name} is neither a PostgreSQL function nor defined in the schema files{}",
+                    crate::suggest::hint(&name, builtin_functions::names())
+                ),
+                span,
+            );
+        }
+        if cast && let Some(hint) = hint {
+            // Whether it can return NULL is not known either.
+            return Ok(Typed { ty: hint.ty.clone(), nullable: true });
+        }
         error(
-            format!("pgc does not know the result type of {name}(); add a cast, such as {name}(...)::text"),
+            format!(
+                "pgc does not know the result type of {name}(); add a cast, such as {name}(...)::text, \
+                 which also makes it a value that may be NULL"
+            ),
             span,
         )
     }

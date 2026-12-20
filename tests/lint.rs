@@ -97,6 +97,25 @@ fn foreign_keys_need_an_index_across_files() {
         "create table tags (order_id bigint references orders, tag text, primary key (order_id, tag));";
     let found = lint(&[users, orders, index, keyed], &Options::default());
     assert!(found[3].as_ref().unwrap().is_empty(), "a primary key that starts with it counts");
+
+    // A partial index serves the check a delete runs only when PostgreSQL
+    // can prove its condition from `user_id = $1`.
+    for (filter, counts) in [
+        ("where user_id is not null", true),
+        ("where user_id is not null and (user_id is not null)", true),
+        ("where status = 'open'", false),
+        ("where user_id > 0", false),
+        ("where id is not null", false),
+        ("where user_id is null", false),
+        ("where user_id is not null or status = 'open'", false),
+    ] {
+        let orders =
+            "create table orders (id bigint primary key, status text, user_id bigint references users);";
+        let index = format!("create index on orders (user_id) {filter};");
+        let found = lint(&[users, orders, &index], &Options::default());
+        let reported = found[1].as_ref().unwrap().iter().any(|f| f.rule == "foreign-key-index");
+        assert_eq!(reported, !counts, "{filter}");
+    }
 }
 
 #[test]

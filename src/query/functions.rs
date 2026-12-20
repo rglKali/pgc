@@ -150,6 +150,8 @@ pub(crate) fn call(name: &str, args: &[Typed], star: bool) -> Option<Typed> {
         // Identifiers and sequences
         "gen_random_uuid" | "uuidv4" | "uuidv7" => not_null(Type::builtin("uuid")),
         "nextval" | "currval" | "setval" | "lastval" => not_null(Type::builtin("int8")),
+        // NULL when the column has no sequence.
+        "pg_get_serial_sequence" => nullable(text.clone()),
         "txid_current" => not_null(Type::builtin("int8")),
 
         // Conditionals and others

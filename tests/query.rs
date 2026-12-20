@@ -181,8 +181,35 @@ fn errors_say_what_to_do() {
     assert!(error("SELECT $1").contains("add a cast, such as $1::text"), "{}", error("SELECT $1"));
     assert!(error("SELECT nope FROM users").contains("column nope does not exist"));
     assert!(error("SELECT id FROM users, orders").contains("ambiguous"));
-    assert!(error("SELECT mystery(id) FROM users").contains("does not know the result type of mystery()"));
+    assert!(
+        error("SELECT mystery(id)::text FROM users")
+            .contains("function mystery is neither a PostgreSQL function nor defined in the schema files"),
+        "a cast does not make a misspelled name pass"
+    );
+    assert!(
+        error("SELECT pg_get_serial_sequenc('users', 'id')::text")
+            .contains("did you mean pg_get_serial_sequence?")
+    );
+    let unknown = error("SELECT pg_size_pretty(1::int8)");
+    assert!(unknown.contains("does not know the result type of pg_size_pretty(); add a cast"), "{unknown}");
     assert!(error("SELECT * FROM nothing").contains("relation nothing does not exist"));
+}
+
+#[test]
+fn casts_type_the_functions_pgc_does_not_know() {
+    // A PostgreSQL function pgc has no type for: the cast says it, and
+    // whether it is NULL is not known.
+    assert_eq!(columns("SELECT pg_size_pretty(1::int8)::text AS size"), ["size text?"]);
+    assert_eq!(columns("SELECT pg_size_pretty(1::int8)::text AS \"size!\""), ["size text"]);
+    assert_eq!(columns("SELECT length(pg_size_pretty(1::int8)::text) AS n"), ["n int4?"]);
+    // Only a cast directly on the call: a comparison says nothing of its type.
+    assert!(error("SELECT id FROM users WHERE name = pg_size_pretty(1::int8)").contains("does not know"));
+    assert_eq!(
+        columns(
+            "SELECT nextval(pg_get_serial_sequence('users', 'id')) AS id, pg_get_serial_sequence('users', 'id') AS seq"
+        ),
+        ["id int8", "seq text?"]
+    );
 }
 
 #[test]
@@ -191,6 +218,11 @@ fn only_aliases_override_nullability() {
     assert_eq!(columns("SELECT 1"), ["?column? int4"]);
     assert_eq!(columns("SELECT name AS \"name!\" FROM users"), ["name text"]);
     assert_eq!(columns("SELECT id AS \"id?\" FROM users"), ["id int8?"]);
+    // Where the marks are, to send the SQL without them.
+    let sql = "WITH c AS (SELECT count(*) AS \"k!\" FROM users) SELECT k AS \"k?\", 1 AS one FROM c";
+    let marks: Vec<&str> = analysis(sql).marks.iter().map(|&end| &sql[end - 2..end]).collect();
+    assert_eq!(marks.len(), 2);
+    assert!(marks.iter().all(|m| *m == "!\"" || *m == "?\""), "{marks:?}");
 }
 
 #[test]

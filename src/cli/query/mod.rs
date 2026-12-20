@@ -59,7 +59,8 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
         return None;
     }
     let mut analyses = Vec::new();
-    for query in &queries {
+    let mut unmarked = Vec::new();
+    for (index, query) in queries.iter().enumerate() {
         let source = &sources[query.file];
         let located =
             |offset: usize| Span { start: query.file_offset(offset), end: query.file_offset(offset) };
@@ -104,6 +105,18 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
                     reporter.error_at(source, &message, query.name_span);
                     continue;
                 }
+                // `"total!"` is sent as `"total"`: the alias ends with its
+                // closing quote, as a `!` or `?` needs one.
+                let mut sql = query.sql.clone();
+                let mut marks = analysis.marks.clone();
+                marks.sort_unstable();
+                marks.dedup();
+                for end in marks.iter().rev() {
+                    if sql[..*end].ends_with("!\"") || sql[..*end].ends_with("?\"") {
+                        sql.remove(end - 2);
+                    }
+                }
+                unmarked.push((index, sql));
                 analyses.push(analysis)
             }
             Err(error) => {
@@ -117,6 +130,9 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
     }
     if reporter.failed() {
         return None;
+    }
+    for (index, sql) in unmarked {
+        queries[index].sql = sql;
     }
     Some(Analysed { sources, queries, analyses })
 }
