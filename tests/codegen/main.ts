@@ -4,7 +4,9 @@
 import assert from "node:assert/strict";
 import pg from "pg";
 import { countPeople } from "./db/admin/stats.js";
+import * as events from "./db/events.js";
 import * as people from "./db/people.js";
+import type { Listener } from "./db/pgc.js";
 
 const pool = new pg.Pool();
 const client = await pool.connect();
@@ -70,5 +72,36 @@ assert.equal(await countPeople(pool), 2n);
 await people.touch(pool, { id });
 assert.equal(await people.delete_(pool, { id: other }), 1);
 assert.equal(await people.delete_(pool, { id: other }), 0);
+
+// A listener on a client of its own hears what a query on the pool notifies.
+const listener = new pg.Client();
+await listener.connect();
+const added: string[] = [];
+const pings: string[] = [];
+const stopAdded = await events.personAdded(listener, (name) => added.push(name));
+const stopPings = await events.pings(listener, (payload) => pings.push(payload));
+await events.announcePerson(pool, { name: "Ada" });
+await events.ping(pool);
+await until(() => added.length === 1 && pings.length === 1);
+assert.deepEqual(added, ["Ada"]);
+assert.deepEqual(pings, [""]);
+await stopAdded();
+await events.announcePerson(pool, { name: "Bob" });
+await events.ping(pool);
+await until(() => pings.length === 2);
+assert.deepEqual(added, ["Ada"]);
+await stopPings();
+await listener.end();
+const listens = (_: Listener) => {};
+// @ts-expect-error A Pool's connections are shared: it does not listen.
+listens(pool);
+
 await pool.end();
 console.log("ok");
+
+/** Waits until `done`, for a second at most. */
+async function until(done: () => boolean): Promise<void> {
+  for (let i = 0; i < 100 && !done(); i++) {
+    await new Promise((resolve) => setTimeout(resolve, 10));
+  }
+}

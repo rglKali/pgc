@@ -871,3 +871,84 @@ fn parameters_are_typed_as_postgres_types_them() {
     }
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
+
+#[test]
+fn listen_queries_listen_on_a_connection_of_their_own() {
+    let schema = "create table jobs (id bigint primary key);
+create function jobs_added() returns trigger language plpgsql as $$
+begin
+  perform pg_notify('Jobs', new.id::text);
+  return new;
+end;
+$$;
+";
+    let queries = "-- name: NewJobs :listen
+listen Jobs;
+
+-- name: Done :listen
+listen done;
+
+-- name: Finish :exec
+notify done, 'all';
+
+-- name: Announce :exec
+select pg_notify('done', @payload);
+";
+    let dir = project("listen", &[("db/schema.sql", schema), ("db/queries/jobs.sql", queries)]);
+    let output = pgc_in(&dir, &["query", "check"]);
+    assert!(output.status.success(), "{}", text(&output.stderr));
+    assert_eq!(
+        text(&output.stdout),
+        "NewJobs :listen on jobs\nDone :listen on done\nFinish :exec()\nAnnounce :exec(@payload text) -> pg_notify void\n"
+    );
+    // pg_notify('Jobs') is not `listen Jobs`, which is jobs.
+    let stderr = text(&output.stderr);
+    assert!(stderr.contains("warning: query NewJobs listens on the channel jobs, which nothing"), "{stderr}");
+    assert!(stderr.contains("`listen \"Jobs\"`"), "{stderr}");
+    assert!(!stderr.contains("query Done"), "{stderr}");
+
+    for (language, file, expected) in [
+        (
+            "go",
+            "db/jobs.go",
+            "func NewJobs(ctx context.Context, conn *pgx.Conn) (stop func(context.Context) error, err error) {",
+        ),
+        ("py", "db/jobs.py", "async def new_jobs(conn: Listener, handle: Handler) -> Stop:"),
+        ("ts", "db/jobs.ts", "return pgc.listen(client, \"jobs\", handle);"),
+    ] {
+        let output = pgc_in(&dir, &["query", language]);
+        assert!(output.status.success(), "{}", text(&output.stderr));
+        let code = std::fs::read_to_string(dir.join(file)).unwrap();
+        assert!(code.contains(expected), "{code}");
+    }
+
+    let wrong = [
+        ("-- name: Jobs :exec\nlisten jobs;\n", "query Jobs listens, so it is :listen"),
+        ("-- name: Jobs :listen\nnotify jobs;\n", "query Jobs is :listen, so it is `listen channel`"),
+        ("-- name: Stop :exec\nunlisten *;\n", "query Stop unlistens, which needs no query"),
+        ("-- name: Ping :one\nselect pg_notify('x', 'y');\n", "query Ping returns void"),
+    ];
+    for (queries, message) in wrong {
+        std::fs::write(dir.join("db/queries/jobs.sql"), queries).unwrap();
+        let output = pgc_in(&dir, &["query", "check"]);
+        assert!(
+            !output.status.success() && text(&output.stderr).contains(message),
+            "{}",
+            text(&output.stderr)
+        );
+    }
+    // A listener is a function of the package, as the file's interface is.
+    std::fs::write(
+        dir.join("db/queries/jobs.sql"),
+        "-- name: Jobs :listen\nlisten jobs;\n\n-- name: Ping :exec\nnotify jobs;\n",
+    )
+    .unwrap();
+    let output = pgc_in(&dir, &["query", "go"]);
+    assert!(
+        !output.status.success()
+            && text(&output.stderr).contains("would name the interface of its queries Jobs"),
+        "{}",
+        text(&output.stderr)
+    );
+    std::fs::remove_dir_all(dir).unwrap();
+}

@@ -120,7 +120,8 @@ fn call_at(function: &str, args: &[String], start: usize, indent: usize) -> Stri
 fn string(sql: &str) -> String {
     let escaped = sql.replace('\\', "\\\\").replace("\"\"\"", "\\\"\\\"\\\"");
     // The constant's name and ` = """` take some of the first line.
-    if sql.contains('\n') || sql.len() > WIDTH - 40 {
+    // A quote at the end would close the string early.
+    if sql.contains('\n') || sql.len() > WIDTH - 40 || sql.ends_with('"') {
         format!("\"\"\"\n{escaped}\n\"\"\"")
     } else {
         format!("\"\"\"{escaped}\"\"\"")
@@ -146,9 +147,23 @@ pub struct File<'a> {
 pub fn generate(files: &[File]) -> Result<Vec<(String, String)>, (usize, String)> {
     let mut all_enums = Vec::new();
     let mut out = Vec::new();
+    let mut listens = false;
     for file in files {
         let mut enum_types = Vec::new();
         let (imports, body) = module_body(&file.queries, &mut enum_types)?;
+        let (listeners, others): (Vec<&_>, Vec<&_>) =
+            file.queries.iter().partition(|q| q.1.channel.is_some());
+        listens |= !listeners.is_empty();
+        if let Some(query) = file.queries.iter().find(|q| python_local(&snake(&q.1.name)) == "listen")
+            && !listeners.is_empty()
+        {
+            return Err((
+                query.0,
+                "it would make a function named listen, which the listeners of its file import from pgc.py: \
+                 rename it"
+                    .into(),
+            ));
+        }
         let mut text = super::generated_line("#") + "\nfrom __future__ import annotations\n\n";
         for import in &imports {
             text.push_str(&format!("import {import}\n"));
@@ -156,8 +171,17 @@ pub fn generate(files: &[File]) -> Result<Vec<(String, String)>, (usize, String)
         if !imports.is_empty() {
             text.push('\n');
         }
-        let mut names = vec!["Connection".to_string()];
+        let mut names = Vec::new();
+        if !others.is_empty() {
+            names.push("Connection".to_string());
+        }
+        if !listeners.is_empty() {
+            names.extend(["Handler", "Listener", "Stop"].map(String::from));
+        }
         names.extend(enum_types.iter().map(|(name, _)| enum_name(name)));
+        if !listeners.is_empty() {
+            names.push("listen".into());
+        }
         // From the package's root: `.pgc`, or `..pgc` in a subpackage.
         let from = format!("{}pgc", ".".repeat(file.module.len()));
         let line = format!("from {from} import {}", names.join(", "));
@@ -170,8 +194,9 @@ pub fn generate(files: &[File]) -> Result<Vec<(String, String)>, (usize, String)
             }
             text.push(')');
         }
-        // Then the first query's SQL constant, after one blank line, as isort has it.
-        text.push_str("\n\n");
+        // Then the first query's SQL constant, after one blank line, as isort
+        // has it, or a listener's function, after two.
+        text.push_str(if body.starts_with("async def") { "\n\n\n" } else { "\n\n" });
         text.push_str(body.trim_end());
         text.push('\n');
         out.push((format!("{}.py", file.module.join("/")), text));
@@ -181,7 +206,7 @@ pub fn generate(files: &[File]) -> Result<Vec<(String, String)>, (usize, String)
             }
         }
     }
-    out.insert(0, ("pgc.py".into(), shared(&all_enums)));
+    out.insert(0, ("pgc.py".into(), shared(&all_enums, listens)));
     Ok(out)
 }
 
@@ -196,6 +221,29 @@ fn module_body(
         let fail = |message: String| (index, message);
         let function = python_local(&snake(&query.name));
         let constant = snake(&query.name).to_uppercase();
+        if let Some(channel) = &query.channel {
+            body.push_str(&format!("async def {function}(conn: Listener, handle: Handler) -> Stop:\n"));
+            let mut doc = query.doc.clone();
+            if !doc.is_empty() {
+                doc.push(String::new());
+            }
+            doc.extend([
+                format!("Listens on the channel {channel}, on conn: a connection of its own, as"),
+                "asyncpg's pool removes the listeners of a connection it takes back.".into(),
+                "handle gets the payload of each notification. Returns stop, which stops".into(),
+                "listening.".into(),
+            ]);
+            body.push_str(&format!("    \"\"\"{}\n", doc[0]));
+            for line in &doc[1..] {
+                if line.is_empty() { body.push('\n') } else { body.push_str(&format!("    {line}\n")) }
+            }
+            body.push_str("    \"\"\"\n");
+            body.push_str(&format!(
+                "    return await listen(conn, {}, handle)\n\n\n",
+                string_literal(channel)
+            ));
+            continue;
+        }
         for param in &analysis.params {
             enums(&param.ty, enum_types);
         }
@@ -228,9 +276,11 @@ fn module_body(
                 query.kind.as_str()
             )));
         }
-        let field_names = unique(analysis.columns.iter().map(|c| python_field(&c.name)).collect());
+        // The columns of a query that returns no rows are never read.
+        let columns = if returns_rows { &analysis.columns[..] } else { &[] };
+        let field_names = unique(columns.iter().map(|c| python_field(&c.name)).collect());
         let mut fields = Vec::new();
-        for (column, field) in analysis.columns.iter().zip(&field_names) {
+        for (column, field) in columns.iter().zip(&field_names) {
             let ty = py_type(&column.ty, column.nullable)
                 .map_err(|e| fail(format!("column {}: {e}", column.name)))?;
             imports.extend(ty.imports);
@@ -238,8 +288,8 @@ fn module_body(
         }
         // A `:one` query that may find no row returns None then, so a single
         // column that may be NULL needs a row around it, to tell the two apart.
-        let ambiguous = query.kind == Kind::One && !analysis.one_row && analysis.columns[0].nullable;
-        let single = analysis.columns.len() == 1 && !ambiguous;
+        let ambiguous = query.kind == Kind::One && !analysis.one_row && columns[0].nullable;
+        let single = columns.len() == 1 && !ambiguous;
         let row_class = format!("{}Row", pascal(&query.name));
         let row_type = if single { fields[0].1.clone() } else { row_class.clone() };
 
@@ -256,7 +306,7 @@ fn module_body(
         // The row, built from a record `r`, at an indent.
         let build = |indent: usize| -> String {
             if single {
-                return convert("r[0]", &analysis.columns[0].ty, analysis.columns[0].nullable);
+                return convert("r[0]", &columns[0].ty, columns[0].nullable);
             }
             let values: Vec<String> = analysis
                 .columns
@@ -273,6 +323,7 @@ fn module_body(
             Kind::Many => format!("list[{row_type}]"),
             Kind::Exec => "None".into(),
             Kind::ExecRows => "int".into(),
+            Kind::Listen => unreachable!("listeners are written above"),
         };
         let mut signature = vec!["conn: Connection".to_string()];
         if !params.is_empty() {
@@ -342,6 +393,7 @@ fn module_body(
                 body.push_str(&await_call("execute", "tag = "));
                 body.push_str("    # Such as \"UPDATE 3\".\n    return int(tag.rsplit(\" \", 1)[-1])\n");
             }
+            Kind::Listen => {}
         }
         body.push_str("\n\n");
     }
@@ -349,9 +401,59 @@ fn module_body(
     Ok((imports, body))
 }
 
-/// `pgc.py`: the connection type, and the enums the modules use.
-fn shared(enum_types: &[(QualifiedName, Vec<String>)]) -> String {
+/// A Python string literal, as `repr` writes it for plain text.
+fn string_literal(text: &str) -> String {
+    format!("\"{}\"", text.replace('\\', "\\\\").replace('"', "\\\""))
+}
+
+/// What `pgc.py` has for listeners: the connection type, and the function
+/// that each listener calls.
+const LISTEN: &str = r#"# What asyncpg calls with a notification: the connection, the process that
+# notified, the channel and the payload.
+Callback = collections.abc.Callable[
+    [typing.Any, int, str, object], collections.abc.Awaitable[None]
+]
+
+# What a listener calls with the payload of each notification.
+Handler = collections.abc.Callable[[str], collections.abc.Awaitable[object]]
+
+# What stops a listener.
+Stop = collections.abc.Callable[[], collections.abc.Awaitable[None]]
+
+
+class Listener(typing.Protocol):
+    """A connection that listens: an asyncpg connection of its own, not a pool."""
+
+    async def add_listener(self, channel: str, callback: Callback) -> None: ...
+
+    async def remove_listener(self, channel: str, callback: Callback) -> None: ...
+
+
+async def listen(conn: Listener, channel: str, handle: Handler) -> Stop:
+    """Calls handle with the payload of each notification on channel."""
+
+    async def callback(
+        _conn: object, _pid: int, _channel: str, payload: object
+    ) -> None:
+        await handle(str(payload))
+
+    await conn.add_listener(channel, callback)
+
+    async def stop() -> None:
+        await conn.remove_listener(channel, callback)
+
+    return stop
+
+
+"#;
+
+/// `pgc.py`: the connection type, the enums the modules use, and what
+/// listeners need, if a query listens.
+fn shared(enum_types: &[(QualifiedName, Vec<String>)], listens: bool) -> String {
     let mut out = super::generated_line("#") + "\nfrom __future__ import annotations\n\n";
+    if listens {
+        out.push_str("import collections.abc\n");
+    }
     if !enum_types.is_empty() {
         out.push_str("import enum\n");
     }
@@ -366,6 +468,9 @@ fn shared(enum_types: &[(QualifiedName, Vec<String>)]) -> String {
          async def fetch(self, query: str, *args: typing.Any) -> list[asyncpg.Record]: ...\n\n    \
          async def fetchrow(\n        self, query: str, *args: typing.Any\n    ) -> asyncpg.Record | None: ...\n\n\n",
     );
+    if listens {
+        out.push_str(LISTEN);
+    }
     for (name, labels) in enum_types {
         out.push_str(&format!(
             "class {}(enum.StrEnum):\n    \"\"\"The enum {name}.\"\"\"\n\n",

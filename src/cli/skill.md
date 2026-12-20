@@ -67,7 +67,8 @@ select id, name from users where email = @email;
 ```
 
 - `:one`, `:many`, `:exec` or `:execrows` says what it returns; parameters are `@name`.
-  `pgc query new NAME` starts one.
+  `pgc query new NAME` starts one. `listen channel` is a `:listen` query, and its function needs a
+  connection of its own, never a pool; `pgc query --help` shows it in each language.
 - `pgc query check` shows the types pgc infers. Where it cannot tell, it says so: add a cast, such
   as `@since::date`. End an alias with `!` or `?` to say a column is never or may be NULL.
 - Then generate the code with the command for the project's language: `pgc query go`, `pgc query py`

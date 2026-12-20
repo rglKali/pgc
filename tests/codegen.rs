@@ -2,8 +2,10 @@
 //! From the fixture in tests/codegen (a schema with every type pgc maps,
 //! and queries of every kind), each test generates one language, then:
 //!
-//!   go           go vet, and gofmt finds nothing to change
-//!   python       ruff check, ruff format --check, and ty
+//!   go           go vet, and gofmt finds nothing to change; main.go uses
+//!                the code
+//!   python       ruff check, ruff format --check, and ty, which also
+//!                checks how main.py uses the code
 //!   typescript   tsc with every strict option, and prettier --check; then
 //!                the code runs on PostgreSQL (tests/codegen/main.ts), which
 //!                checks every value read back
@@ -57,9 +59,11 @@ fn tool(dir: &Path, program: &str) -> Command {
 fn go() {
     let dir = TempDir::new("codegen-go");
     generate(&dir.0, "go");
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/codegen");
+    std::fs::copy(fixture.join("main.go"), dir.0.join("main.go")).unwrap();
     run(tool(&dir.0, "go").args(["mod", "init", "codegen"]));
     run(tool(&dir.0, "go").args(["mod", "tidy"]));
-    let unformatted = run(tool(&dir.0, "gofmt").args(["-l", "db"]));
+    let unformatted = run(tool(&dir.0, "gofmt").args(["-l", "db", "main.go"]));
     assert!(
         unformatted.stdout.is_empty(),
         "gofmt would change: {}",
@@ -75,9 +79,21 @@ fn python() {
     generate(&dir.0, "py");
     run(tool(&dir.0, "uv").args(["venv", "-q"]));
     run(tool(&dir.0, "uv").args(["pip", "install", "-q", "asyncpg", "asyncpg-stubs"]));
-    run(tool(&dir.0, "ruff").args(["check", "-q", "db"]));
-    run(tool(&dir.0, "ruff").args(["format", "-q", "--check", "db"]));
-    run(tool(&dir.0, "ty").args(["check", "-q", "--python", ".venv", "db"]));
+    let fixture = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/codegen");
+    std::fs::copy(fixture.join("main.py"), dir.0.join("main.py")).unwrap();
+    run(tool(&dir.0, "ruff").args(["check", "-q", "db", "main.py"]));
+    run(tool(&dir.0, "ruff").args(["format", "-q", "--check", "db", "main.py"]));
+    // An ignore that ignores nothing is an error: main.py expects one.
+    run(tool(&dir.0, "ty").args([
+        "check",
+        "-q",
+        "--python",
+        ".venv",
+        "--error",
+        "unused-ignore-comment",
+        "db",
+        "main.py",
+    ]));
 }
 
 const TSCONFIG: &str = r#"{

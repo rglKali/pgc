@@ -142,3 +142,14 @@ create function directives_use_variable(name text) returns bigint language plpgs
 begin
     return (select count(*) from directives_t where directives_t.name = name);
 end $$;
+
+-- Notifications.
+create function notifies() returns trigger language plpgsql as $$
+begin
+    notify accounts_changed;
+    notify "Accounts", 'changed';
+    perform pg_notify('accounts', new.id::text);
+    listen elsewhere;
+    unlisten *;
+    return new;
+end $$;

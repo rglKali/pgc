@@ -99,6 +99,8 @@ What a query returns:
                                   Python: None         TypeScript: void
   :execrows  the number of rows   Go: (int64, error)
              it changed           Python: int          TypeScript: number
+  :listen    notifications on     Go: (stop, error)    Python: stop
+             a channel            TypeScript: stop
 
 A query with one column returns that column's value rather than a row type,
 and needs no name for it. With more, each column needs a name: an expression
@@ -110,6 +112,22 @@ row with returning, unless on conflict can skip it. Their :one functions in
 Python and TypeScript return the row itself, not `Row | None` or `Row | null`.
 Otherwise, a single column that may be NULL comes in a row type, so that None
 or null means \"no row\".
+
+LISTEN and NOTIFY: `notify jobs, 'text'` and `select pg_notify('jobs', @payload)`
+are :exec queries; a payload that is a parameter needs pg_notify. `listen jobs`
+is a :listen query. Its function listens on a connection of its own, never a
+pool, whose connections are shared, and returns stop, which stops listening:
+
+  Go          ListenJobs(ctx, conn *pgx.Conn); conn.WaitForNotification(ctx)
+              then waits, and n.Channel == ListenJobsChannel tells its own
+  Python      await listen_jobs(conn, handle), with an asyncpg connection;
+              handle is async, and gets each payload
+  TypeScript  await listenJobs(client, handle), with a Client, or a
+              PoolClient kept out of the pool; handle gets each payload
+
+Payloads are text. `listen Jobs` is the channel jobs, as PostgreSQL folds names,
+but pg_notify('Jobs', ...) is Jobs: pgc warns about a channel a query listens on
+that nothing in the schema files or the queries notifies.
 
 Parameters are written @name, or $1, $2 and so on; not both in one query.
 
@@ -238,7 +256,7 @@ Set up a project in the current directory: a commented pgc.toml, an empty
 db/schema.sql, and the db/migrations/ and db/queries/ directories, or the
 paths the settings name instead. Existing files are kept.
 
-pgc.toml pins this release of pgc (`pgc = \"0.4\"`): other releases refuse to
+pgc.toml pins this release of pgc (`pgc = \"0.5\"`): other releases refuse to
 run in the project, so that everyone generates the same code. To upgrade,
 change the pin, regenerate the code, and commit both together.")]
     Init {
@@ -958,6 +976,8 @@ enum NewKind {
     Exec,
     /// The number of rows changed
     Execrows,
+    /// Notifications on a channel
+    Listen,
 }
 
 fn main() -> ExitCode {
@@ -1053,6 +1073,7 @@ fn main() -> ExitCode {
                             NewKind::Many => QueryKind::Many,
                             NewKind::Exec => QueryKind::Exec,
                             NewKind::Execrows => QueryKind::ExecRows,
+                            NewKind::Listen => QueryKind::Listen,
                         };
                         query::new(&config, &name, kind, file, &mut reporter)
                     }

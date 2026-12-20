@@ -90,3 +90,19 @@ select nextval(pg_get_serial_sequence('tasks', 'id')) as id;
 
 -- name: Marked :one
 with c as (select count(*) as "k!" from tasks) select k as "total!" from c;
+
+-- name: NotifyTask :exec
+select pg_notify('tasks', @payload);
+
+-- name: NotifyTaskId :exec
+select pg_notify('tasks', @id::text);
+
+-- name: NotifyDone :exec
+notify tasks, 'done';
+
+-- name: ListenTasks :listen
+listen tasks;
+
+-- name: NotifyPayloadParam :exec
+-- postgres refuses
+notify tasks, @payload;

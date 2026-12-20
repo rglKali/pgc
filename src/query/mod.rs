@@ -28,10 +28,12 @@
 
 mod builtin_functions;
 mod functions;
+mod notify;
 mod types;
 
 use std::collections::{BTreeMap, HashSet};
 
+pub use notify::Notifications;
 pub use types::Type;
 
 use crate::ast::{
@@ -429,7 +431,12 @@ impl<'a> Analyzer<'a> {
             StatementKind::Insert(insert) => self.insert(insert),
             StatementKind::Update(update) => self.update(update),
             StatementKind::Delete(delete) => self.delete(delete),
-            _ => error("pgc generates code for SELECT, INSERT, UPDATE and DELETE statements", statement.span),
+            // A payload is a string, never a parameter: pg_notify takes one.
+            StatementKind::Notify(_) | StatementKind::Listen(_) => Ok(Vec::new()),
+            _ => error(
+                "pgc generates code for SELECT, INSERT, UPDATE, DELETE, NOTIFY and LISTEN statements",
+                statement.span,
+            ),
         }
     }
 
@@ -1865,7 +1872,9 @@ impl<'a> Analyzer<'a> {
                 return Ok(result);
             }
         }
-        let mut args = self.args(call, None)?;
+        let params: Option<Vec<(Type, Option<String>)>> =
+            functions::builtin_params(&name).map(|types| types.into_iter().map(|ty| (ty, None)).collect());
+        let mut args = self.args(call, params.as_deref())?;
         // Arguments that only their sibling's type can tell, as in
         // `greatest`-like functions and `coalesce`-like aggregates.
         if args.iter().any(|a| a.ty.is_unknown())

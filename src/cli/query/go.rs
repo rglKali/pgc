@@ -146,7 +146,14 @@ pub fn generate(package: &str, files: &[File]) -> Result<Vec<(String, String)>, 
     let mut taken: BTreeSet<String> = ["DBTX", "Queries", "New"].into_iter().map(String::from).collect();
     for file in files {
         let part = queries_part(&file.queries, &mut enum_types)?;
-        taken.extend(part.types.iter().cloned());
+        for (index, name) in &part.types {
+            if !taken.insert(name.clone()) {
+                return Err((
+                    *index,
+                    format!("it would make {name}, which another generated name is: rename it"),
+                ));
+            }
+        }
         let interface = go_exported(&file.stem);
         if !taken.insert(interface.clone()) {
             let index = file.queries.first().map_or(0, |q| q.0);
@@ -160,14 +167,17 @@ pub fn generate(package: &str, files: &[File]) -> Result<Vec<(String, String)>, 
             ));
         }
         let mut text = header(package, &part.imports);
-        text.push_str(&format!(
-            "// {interface} has the queries in {}.\ntype {interface} interface {{\n",
-            file.source
-        ));
-        for signature in &part.signatures {
-            text.push_str(&format!("\t{signature}\n"));
+        // Listeners are functions, not methods: a file of them alone has no interface.
+        if !part.signatures.is_empty() {
+            text.push_str(&format!(
+                "// {interface} has the queries in {}.\ntype {interface} interface {{\n",
+                file.source
+            ));
+            for signature in &part.signatures {
+                text.push_str(&format!("\t{signature}\n"));
+            }
+            text.push_str(&format!("}}\n\nvar _ {interface} = (*Queries)(nil)\n\n"));
         }
-        text.push_str(&format!("}}\n\nvar _ {interface} = (*Queries)(nil)\n\n"));
         text.push_str(part.body.trim_end());
         text.push('\n');
         out.push((format!("{}.go", file.stem), text));
@@ -191,8 +201,9 @@ struct Part {
     body: String,
     /// The method signatures, for the file's interface.
     signatures: Vec<String>,
-    /// The type names it declares: row types.
-    types: Vec<String>,
+    /// The names it declares in the package, with the query of each: row
+    /// types, and listeners and their channels.
+    types: Vec<(usize, String)>,
 }
 
 /// The start of a Go file: the package and its imports.
@@ -231,6 +242,14 @@ fn queries_part(
         let fail = |message: String| (index, message);
         let name = go_exported(&query.name);
         let constant = go_local(&query.name);
+        if let Some(channel) = &query.channel {
+            imports.insert("github.com/jackc/pgx/v5");
+            // Functions, not methods: they share the package's names.
+            types.push((index, name.clone()));
+            types.push((index, format!("{name}Channel")));
+            listener(&name, &constant, channel, query, &mut body);
+            continue;
+        }
         for param in &analysis.params {
             enums(&param.ty, enum_types);
         }
@@ -267,18 +286,20 @@ fn queries_part(
                 query.kind.as_str()
             )));
         }
-        let field_names = unique(analysis.columns.iter().map(|c| go_exported(&c.name)).collect());
+        // The columns of a query that returns no rows are never read.
+        let columns = if returns_rows { &analysis.columns[..] } else { &[] };
+        let field_names = unique(columns.iter().map(|c| go_exported(&c.name)).collect());
         let mut fields = Vec::new();
-        for (column, field) in analysis.columns.iter().zip(&field_names) {
+        for (column, field) in columns.iter().zip(&field_names) {
             let ty = go_type(&column.ty, column.nullable)
                 .map_err(|e| fail(format!("column {}: {e}", column.name)))?;
             imports.extend(ty.imports);
             fields.push(vec![field.clone(), ty.name]);
         }
-        let single = analysis.columns.len() == 1;
+        let single = columns.len() == 1;
         let row_type = if single { fields[0][1].clone() } else { format!("{name}Row") };
         if returns_rows && !single {
-            types.push(row_type.clone());
+            types.push((index, row_type.clone()));
         }
         if returns_rows && !single {
             body.push_str(&format!("type {row_type} struct {{\n"));
@@ -308,6 +329,7 @@ fn queries_part(
             Kind::Many => format!("([]{row_type}, error)"),
             Kind::Exec => "error".to_string(),
             Kind::ExecRows => "(int64, error)".to_string(),
+            Kind::Listen => unreachable!("listeners are written above"),
         };
         signatures.push(format!("{name}(ctx context.Context{params}) {result}"));
         match query.kind {
@@ -351,10 +373,44 @@ fn queries_part(
                  \treturn tag.RowsAffected(), nil\n\
                  }}\n\n"
             )),
+            Kind::Listen => {}
         }
     }
 
     Ok(Part { imports, body, signatures, types })
+}
+
+/// A `:listen` query: a function that listens on a connection, and the
+/// channel's name, to tell its notifications from others'.
+fn listener(name: &str, constant: &str, channel: &str, query: &Query, body: &mut String) {
+    let unlisten = format!("unlisten {}", super::quoted_name(channel));
+    body.push_str(&format!("const {constant} = {}\n\n", raw_string(&query.sql)));
+    body.push_str(&format!(
+        "// {name}Channel is the channel {name} listens on: the Channel of its notifications.\n\
+         const {name}Channel = {channel:?}\n\n"
+    ));
+    let mut doc = query.doc.clone();
+    if !doc.is_empty() {
+        doc.push(String::new());
+    }
+    doc.extend([
+        format!("{name} listens on the channel {channel}, on conn: a connection of its own,"),
+        "as a pool's connections are shared. conn.WaitForNotification waits for the".into(),
+        format!("next notification. stop stops listening; {name} undoes nothing else."),
+    ]);
+    doc_comment(name, &doc, body);
+    body.push_str(&format!(
+        "func {name}(ctx context.Context, conn *pgx.Conn) (stop func(context.Context) error, err error) {{\n\
+         \tif _, err := conn.Exec(ctx, {constant}); err != nil {{\n\
+         \t\treturn nil, err\n\
+         \t}}\n\
+         \treturn func(ctx context.Context) error {{\n\
+         \t\t_, err := conn.Exec(ctx, {})\n\
+         \t\treturn err\n\
+         \t}}, nil\n\
+         }}\n\n",
+        raw_string(&unlisten)
+    ));
 }
 
 /// `pgc.go`: what the files of queries share.

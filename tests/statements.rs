@@ -494,3 +494,18 @@ fn drop_comment_and_grant() {
     let grant = parse_as!(Grant, "GRANT USAGE ON SCHEMA a, b TO c");
     assert!(matches!(grant.target, Some(GrantTarget::Objects(objects)) if objects.len() == 2));
 }
+
+#[test]
+fn notifications() {
+    let notify = parse_as!(Notify, "NOTIFY Jobs, 'it''s done'");
+    assert_eq!((notify.channel.name.as_str(), notify.payload.as_deref()), ("jobs", Some("it's done")));
+    assert_eq!(parse_as!(Notify, "notify \"Jobs\"").payload, None);
+    assert_eq!(parse_as!(Listen, "LISTEN \"Jobs\"").name, "Jobs");
+    assert_eq!(parse_as!(Unlisten, "unlisten jobs").map(|c| c.name), Some("jobs".into()));
+    assert_eq!(parse_as!(Unlisten, "UNLISTEN *"), None);
+    for sql in ["NOTIFY jobs, 'x'", "NOTIFY \"Jobs\"", "LISTEN jobs", "UNLISTEN *", "UNLISTEN jobs"] {
+        assert_eq!(pgc::to_sql(&parse(sql).unwrap()), format!("{sql};\n"));
+    }
+    // A payload is a string, never an expression.
+    fails("NOTIFY jobs, $1", ErrorKind::Syntax, "1:14: expected a string, found `$1`");
+}

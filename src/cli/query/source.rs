@@ -21,6 +21,8 @@ pub enum Kind {
     Exec,
     /// The number of rows changed.
     ExecRows,
+    /// Notifications on a channel: `listen channel`.
+    Listen,
 }
 
 impl Kind {
@@ -30,6 +32,7 @@ impl Kind {
             ":many" => Some(Kind::Many),
             ":exec" => Some(Kind::Exec),
             ":execrows" => Some(Kind::ExecRows),
+            ":listen" => Some(Kind::Listen),
             _ => None,
         }
     }
@@ -40,6 +43,7 @@ impl Kind {
             Kind::Many => ":many",
             Kind::Exec => ":exec",
             Kind::ExecRows => ":execrows",
+            Kind::Listen => ":listen",
         }
     }
 }
@@ -60,6 +64,8 @@ pub struct Query {
     pub offset: usize,
     /// The names of `@name` parameters, in number order.
     pub named_params: Vec<String>,
+    /// The channel of a `:listen` query, once analysed.
+    pub channel: Option<String>,
     /// Positions in `sql` and `text` that match, at each replaced parameter.
     shifts: Vec<(usize, usize)>,
     /// Where the name line is, for errors about the query as a whole.
@@ -119,7 +125,7 @@ pub fn queries(file: usize, source: &Source) -> (Vec<Query>, Vec<Error>) {
         let name_span = Span { start, end: start + line_end };
         let [name, kind] = words[..] else {
             errors.push(error(
-                "a name line is `-- name: <Name> <:one|:many|:exec|:execrows>`".into(),
+                "a name line is `-- name: <Name> <:one|:many|:exec|:execrows|:listen>`".into(),
                 start,
                 start + line_end,
             ));
@@ -127,7 +133,7 @@ pub fn queries(file: usize, source: &Source) -> (Vec<Query>, Vec<Error>) {
         };
         let Some(kind) = Kind::parse(kind) else {
             errors.push(error(
-                format!("`{kind}` is not a query kind: use :one, :many, :exec or :execrows"),
+                format!("`{kind}` is not a query kind: use :one, :many, :exec, :execrows or :listen"),
                 start,
                 start + line_end,
             ));
@@ -186,6 +192,7 @@ pub fn queries(file: usize, source: &Source) -> (Vec<Query>, Vec<Error>) {
             sql,
             offset,
             named_params,
+            channel: None,
             shifts,
             name_span,
         });

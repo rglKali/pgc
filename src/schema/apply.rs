@@ -328,6 +328,10 @@ impl Applier<'_> {
                 self.ignore("data changes are not part of the schema model");
                 Ok(())
             }
+            StatementKind::Notify(_) | StatementKind::Listen(_) | StatementKind::Unlisten(_) => {
+                self.ignore("notifications are not part of the schema model");
+                Ok(())
+            }
             StatementKind::Do(_) => {
                 self.warn("DO blocks are not run, so any objects they create are missing");
                 Ok(())

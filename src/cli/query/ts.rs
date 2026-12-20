@@ -133,8 +133,9 @@ pub struct File<'a> {
 pub fn generate(files: &[File]) -> Result<Vec<(String, String)>, (usize, String)> {
     let mut all_enums = Vec::new();
     let mut out = Vec::new();
+    let mut listens = false;
     for file in files {
-        let body = module_body(&file.queries, &mut all_enums)?;
+        let body = module_body(&file.queries, &mut all_enums, &mut listens)?;
         // From the root of the out directory: ./pgc.js, or ../pgc.js below it.
         let from = match file.module.len() {
             1 => "./pgc.js".to_string(),
@@ -146,7 +147,7 @@ pub fn generate(files: &[File]) -> Result<Vec<(String, String)>, (usize, String)
         text.push('\n');
         out.push((format!("{}.ts", file.module.join("/")), text));
     }
-    out.insert(0, ("pgc.ts".into(), shared(&all_enums)));
+    out.insert(0, ("pgc.ts".into(), shared(&all_enums, listens)));
     Ok(out)
 }
 
@@ -171,11 +172,50 @@ fn list(open: &str, items: &[String], close: &str, separator: &str, indent: usiz
 fn module_body(
     queries: &[(usize, &Query, &Analysis)],
     enum_types: &mut Vec<(QualifiedName, Vec<String>)>,
+    listens: &mut bool,
 ) -> Result<String, (usize, String)> {
     let mut body = String::new();
     for &(index, query, analysis) in queries {
         let fail = |message: String| (index, message);
         let function = typescript_function(&query.name);
+        if let Some(channel) = &query.channel {
+            let mut doc: Vec<String> = query.doc.iter().map(|l| l.replace("*/", "*\\/")).collect();
+            if !doc.is_empty() {
+                doc.push(String::new());
+            }
+            doc.extend([
+                format!("Listens on the channel {channel}, on client: a Client, or a PoolClient"),
+                "kept out of the pool while it listens, as a Pool's connections are shared.".into(),
+                "handle gets the payload of each notification. Returns stop, which stops".into(),
+                "listening.".into(),
+            ]);
+            body.push_str("/**\n");
+            for line in &doc {
+                body.push_str(&if line.is_empty() { " *\n".to_string() } else { format!(" * {line}\n") });
+            }
+            body.push_str(" */\n");
+            let line = format!(
+                "export async function {function}(client: pgc.Listener, handle: pgc.Handler): Promise<pgc.Stop> {{"
+            );
+            if line.len() <= WIDTH {
+                body.push_str(&line);
+            } else {
+                body.push_str(&format!(
+                    "export async function {function}(\n  client: pgc.Listener,\n  handle: pgc.Handler,\n): Promise<pgc.Stop> {{"
+                ));
+            }
+            body.push('\n');
+            let args = ["client".to_string(), string(channel), "handle".to_string()];
+            let line = format!("  return pgc.listen({});", args.join(", "));
+            if line.len() <= WIDTH {
+                body.push_str(&format!("{line}\n"));
+            } else {
+                body.push_str(&format!("  return pgc.listen(\n    {},\n  );\n", args.join(",\n    ")));
+            }
+            body.push_str("}\n\n");
+            *listens = true;
+            continue;
+        }
         for param in &analysis.params {
             enums(&param.ty, enum_types);
         }
@@ -213,10 +253,12 @@ fn module_body(
                 query.kind.as_str()
             )));
         }
-        let field_names = unique(analysis.columns.iter().map(|c| field(&c.name)).collect());
+        // The columns of a query that returns no rows are never read.
+        let columns = if returns_rows { &analysis.columns[..] } else { &[] };
+        let field_names = unique(columns.iter().map(|c| field(&c.name)).collect());
         let mut fields = Vec::new();
         let mut reads = Vec::new();
-        for (i, (column, name)) in analysis.columns.iter().zip(&field_names).enumerate() {
+        for (i, (column, name)) in columns.iter().zip(&field_names).enumerate() {
             let ty = ts_type(&column.ty).map_err(|e| fail(format!("column {}: {e}", column.name)))?;
             let value = format!("r[{i}]");
             if column.nullable {
@@ -232,8 +274,8 @@ fn module_body(
         }
         // A `:one` query that may find no row returns null then, so a single
         // column that may be NULL needs a row around it, to tell the two apart.
-        let ambiguous = query.kind == Kind::One && !analysis.one_row && analysis.columns[0].nullable;
-        let single = analysis.columns.len() == 1 && !ambiguous;
+        let ambiguous = query.kind == Kind::One && !analysis.one_row && columns[0].nullable;
+        let single = columns.len() == 1 && !ambiguous;
         let row_interface = format!("{}Row", pascal(&query.name));
         let row_type = if single { fields[0].1.clone() } else { row_interface.clone() };
 
@@ -252,6 +294,7 @@ fn module_body(
             Kind::Many => format!("{row_type}[]"),
             Kind::Exec => "void".into(),
             Kind::ExecRows => "number".into(),
+            Kind::Listen => unreachable!("listeners are written above"),
         };
         if !query.doc.is_empty() {
             let doc: Vec<String> = query.doc.iter().map(|l| l.replace("*/", "*\\/")).collect();
@@ -342,6 +385,7 @@ fn module_body(
                 body.push_str(&format!("  const {{ rowCount }} = {call}"));
                 body.push_str("  return rowCount ?? 0;\n");
             }
+            Kind::Listen => {}
         }
         body.push_str("}\n\n");
     }
@@ -536,9 +580,66 @@ export function hstoreParam(
 }
 "#;
 
-/// `pgc.ts`: the connection type, the parsers, and the enums the modules use.
-fn shared(enum_types: &[(QualifiedName, Vec<String>)]) -> String {
+/// What pgc.ts has for listeners.
+const LISTEN: &str = r#"
+/** A notification, as pg gives it. */
+export interface Notification {
+  channel: string;
+  payload?: string | undefined;
+}
+
+/**
+ * A connection that listens: a Client, or a PoolClient kept out of the pool
+ * while it listens. A Pool's connections are shared.
+ */
+export interface Listener {
+  query(text: string): Promise<unknown>;
+  on(event: "notification", listener: (message: Notification) => void): unknown;
+  off(
+    event: "notification",
+    listener: (message: Notification) => void,
+  ): unknown;
+}
+
+/** What a listener calls with the payload of each notification. */
+export type Handler = (payload: string) => void;
+
+/** What stops a listener. */
+export type Stop = () => Promise<void>;
+
+/** Calls handle with the payload of each notification on channel. */
+export async function listen(
+  client: Listener,
+  channel: string,
+  handle: Handler,
+): Promise<Stop> {
+  const name = `"${channel.replaceAll('"', '""')}"`;
+  const listener = (message: Notification) => {
+    if (message.channel === channel) {
+      handle(message.payload ?? "");
+    }
+  };
+  client.on("notification", listener);
+  try {
+    await client.query(`listen ${name}`);
+  } catch (error) {
+    client.off("notification", listener);
+    throw error;
+  }
+  return async () => {
+    client.off("notification", listener);
+    await client.query(`unlisten ${name}`);
+  };
+}
+"#;
+
+/// `pgc.ts`: the connection type, the parsers, the enums the modules use,
+/// and what listeners need, if a query listens.
+fn shared(enum_types: &[(QualifiedName, Vec<String>)], listens: bool) -> String {
     let mut out = super::generated_line("//") + "\n" + SHARED;
+    if listens {
+        out.push_str(LISTEN);
+    }
     for (name, labels) in enum_types {
         let members: Vec<String> = labels.iter().map(|l| string(l)).collect();
         let line = format!("export type {} = {};", enum_name(name), members.join(" | "));

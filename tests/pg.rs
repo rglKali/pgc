@@ -368,12 +368,16 @@ fn query_on_postgres(
             .collect::<Vec<_>>()
             .join(",")
     };
+    // PostgreSQL prepares only queries: `notify` and `listen` are run.
+    let first = sql.split_whitespace().next().unwrap_or("").to_lowercase();
+    let run = matches!(first.as_str(), "notify" | "listen");
+    let prepare = if run { sql.clone() } else { format!("prepare p as {sql}") };
     let prepared = cluster.psql(
         "q",
         &[
             "-At",
             "-c",
-            &format!("prepare p as {sql}"),
+            &prepare,
             "-c",
             "select array_to_string(array(select pgc_test.name(t) from unnest(parameter_types) with ordinality \
              as u(t, i) order by i), ','), array_to_string(array(select pgc_test.name(t) from \
@@ -399,7 +403,11 @@ fn query_on_postgres(
         (false, false, _) => Some(format!("pgc refuses it: {}", message(&json))),
         (false, true, false) => Some(format!("pgc accepts it, but PostgreSQL says: {postgres_error}")),
         (false, true, true) => {
-            let line = String::from_utf8_lossy(&prepared.stdout).trim().to_string();
+            let line = if run {
+                "|".to_string()
+            } else {
+                String::from_utf8_lossy(&prepared.stdout).trim().to_string()
+            };
             let (params, columns) = line.split_once('|').unwrap_or((&line, ""));
             let query = &json["queries"][0];
             let (ours, our_columns) = (types(&query["params"]), types(&query["columns"]));

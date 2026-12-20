@@ -125,6 +125,13 @@ pub enum StatementKind {
     Revoke(Revoke),
     AlterDefaultPrivileges(AlterDefaultPrivileges),
 
+    // Notifications
+    Notify(Notify),
+    /// `LISTEN channel`
+    Listen(Ident),
+    /// `UNLISTEN channel`, or `UNLISTEN *` for `None`.
+    Unlisten(Option<Ident>),
+
     // Script glue, found in dumps and migrations
     Set(SetVariable),
     Do(DoBlock),
@@ -140,6 +147,13 @@ pub struct SetVariable {
     pub name: ObjectName,
     /// Empty for `DEFAULT`. Bare words are stored as strings.
     pub values: Vec<Literal>,
+}
+
+/// `NOTIFY channel [, 'payload']`
+#[derive(Debug, Clone, PartialEq)]
+pub struct Notify {
+    pub channel: Ident,
+    pub payload: Option<String>,
 }
 
 /// `DO [LANGUAGE lang] 'code'`

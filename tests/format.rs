@@ -183,3 +183,12 @@ fn foreign_keys_break_before_references() {
         "create table t (\n    customer_id bigint not null references public.customers_with_a_long_name (id) on delete cascade\n);",
     );
 }
+
+#[test]
+fn notifications_are_formatted() {
+    assert_eq!(
+        lower("NOTIFY  Jobs ,'x';LISTEN Jobs;UNLISTEN  *"),
+        "notify jobs, 'x';\nlisten jobs;\nunlisten *;\n"
+    );
+    check("NOTIFY \"Jobs\", 'it''s'; LISTEN \"Jobs\"; UNLISTEN jobs");
+}

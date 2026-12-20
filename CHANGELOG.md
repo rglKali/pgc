@@ -4,7 +4,37 @@ What changed in each release of pgc, starting from 0.4.0. pgc is 0.x, as the REA
 says: a minor release may change anything, and says here what a project must do to upgrade; a patch
 only fixes bugs, and changes none of what pgc writes.
 
-## Unreleased: 0.4.0
+## 0.5.0: 2026-12-20
+
+### Added
+
+- **LISTEN and NOTIFY.** `notify`, `listen` and `unlisten` are parsed, formatted and linted, in
+  schema files, migrations and PL/pgSQL bodies; they were refused as "not supported yet".
+  `notify channel, 'payload'` and `select pg_notify('channel', @payload)` are `:exec` queries
+  (`pg_notify` is typed: two text parameters, and void). `listen channel` is a new kind of query,
+  `:listen`, whose function listens on a connection of its own, never a pool, and returns `stop`:
+  Go takes a `*pgx.Conn`, with a constant for the channel, to tell its notifications on
+  `WaitForNotification`; Python takes an asyncpg connection and TypeScript a `pg` Client, and call a
+  handler with each payload. pgc warns about a channel that a query listens on and nothing in the
+  schema files or the queries notifies, such as `listen Jobs`, which is `jobs`, against
+  `pg_notify('Jobs', ...)`. `pgc query check --format json` gives each query's `channel`.
+
+### Fixed
+
+- **Python**: a query that ends with a quoted name, such as `select 1 as "One"`, made a string
+  that Python cannot read (`"""..."One""""`). It is now written over lines.
+- **The columns of `:exec` and `:execrows` queries need no type in the generated code**, as it never
+  reads them: `select pg_advisory_lock(1)` was refused, for want of a Go, Python or TypeScript type
+  for void.
+
+### Upgrading
+
+Set `pgc = "0.5"` in `pgc.toml`, then run `pgc query go`, `py` or `ts`, and `pgc skill --write` if
+the project has a skill: its text names `:listen`. Each generated file names 0.5 in its first line;
+otherwise generated code changes only for a Python query that ends with a quoted name, unless a query
+listens.
+
+## 0.4.0: 2026-12-20
 
 pgc was released as 1.0.0 to 1.3.0, and went back to 0.x to be tried on real projects first. Those
 releases were withdrawn; what they had is here.

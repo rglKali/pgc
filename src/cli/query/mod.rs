@@ -8,7 +8,7 @@ mod ts;
 
 use std::path::{Path, PathBuf};
 
-use pgc::ast::Span;
+use pgc::ast::{Span, StatementKind};
 use pgc::query::{Analysis, Type};
 
 use crate::config::Config;
@@ -60,6 +60,7 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
     }
     let mut analyses = Vec::new();
     let mut unmarked = Vec::new();
+    let mut channels = Vec::new();
     for (index, query) in queries.iter().enumerate() {
         let source = &sources[query.file];
         let located =
@@ -83,8 +84,44 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
             reporter.error_at(source, &message, query.name_span);
             continue;
         };
+        let channel = match &statement.kind {
+            StatementKind::Listen(channel) => Some(channel.name.clone()),
+            _ => None,
+        };
+        let misplaced = match (&statement.kind, query.kind) {
+            (StatementKind::Listen(_), Kind::Listen) => None,
+            (StatementKind::Listen(_), _) => Some(format!(
+                "query {} listens, so it is :listen: its function listens on a connection of its own, \
+                 since a pool's connections are shared",
+                query.name
+            )),
+            (_, Kind::Listen) => Some(format!(
+                "query {} is :listen, so it is `listen channel`, such as `listen jobs`",
+                query.name
+            )),
+            (StatementKind::Unlisten(_), _) => Some(format!(
+                "query {} unlistens, which needs no query: the function of a :listen query returns \
+                 one that stops listening",
+                query.name
+            )),
+            _ => None,
+        };
+        if let Some(message) = misplaced {
+            reporter.error_at(source, &message, query.name_span);
+            continue;
+        }
         match pgc::query::analyze(&catalog, statement) {
             Ok(analysis) => {
+                let void = analysis.columns.iter().any(|c| c.ty == Type::builtin("void"));
+                if void && matches!(query.kind, Kind::One | Kind::Many) {
+                    let message = format!(
+                        "query {} returns void, which is no value, as from pg_notify(): make it :exec",
+                        query.name
+                    );
+                    reporter.error_at(source, &message, query.name_span);
+                    continue;
+                }
+                channels.push((index, channel));
                 // One column needs no name: it is returned as a plain value.
                 let unnamed: Vec<String> = analysis
                     .columns
@@ -144,7 +181,66 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
     for (index, sql) in unmarked {
         queries[index].sql = sql;
     }
+    for (index, channel) in channels {
+        queries[index].channel = channel;
+    }
+    unnotified(&catalog, &sources, &queries, reporter);
     Some(Analysed { sources, queries, analyses })
+}
+
+/// A name as SQL writes it: quoted if it needs to be.
+pub(crate) fn quoted_name(name: &str) -> String {
+    if name.contains('"') || pgc::lint::needs_quotes(name) {
+        format!("\"{}\"", name.replace('"', "\"\""))
+    } else {
+        name.to_string()
+    }
+}
+
+/// Warns about each channel a query listens on that nothing in the schema or
+/// the queries notifies, unless something notifies a channel pgc cannot tell.
+fn unnotified(
+    catalog: &pgc::schema::Catalog,
+    sources: &[Source],
+    queries: &[Query],
+    reporter: &mut Reporter,
+) {
+    if queries.iter().all(|q| q.channel.is_none()) {
+        return;
+    }
+    let mut notified = pgc::query::Notifications::default();
+    for query in queries.iter().filter(|q| q.channel.is_none()) {
+        notified.add(&query.sql);
+    }
+    for function in catalog.schemas.values().flat_map(|s| s.functions.values()) {
+        match &function.definition.body {
+            Some(pgc::ast::FunctionBody::Source { definition, .. }) => notified.add(definition),
+            Some(_) => notified.add(&function.definition.to_string()),
+            None => {}
+        }
+    }
+    if notified.dynamic {
+        return;
+    }
+    for query in queries {
+        let Some(channel) = &query.channel else { continue };
+        if notified.channels.contains(channel) {
+            continue;
+        }
+        let hint = match notified.channels.iter().find(|c| c.to_lowercase() == *channel) {
+            Some(other) => format!(
+                "; pg_notify() notifies {other}, as written, while `listen` folds a name to lower case \
+                 unless it is quoted: `listen \"{other}\"`"
+            ),
+            None => ". If something else notifies it, this is fine".into(),
+        };
+        let message = format!(
+            "query {} listens on the channel {channel}, which nothing in the schema files or the queries \
+             notifies{hint}",
+            query.name
+        );
+        reporter.warning(&sources[query.file], &message, query.name_span);
+    }
 }
 
 fn describe(ty: &Type, nullable: bool) -> String {
@@ -170,6 +266,10 @@ fn signatures(analysed: &Analysed) -> String {
             .collect();
         let columns: Vec<String> =
             analysis.columns.iter().map(|c| format!("{} {}", c.name, describe(&c.ty, c.nullable))).collect();
+        if let Some(channel) = &query.channel {
+            out.push_str(&format!("{} :listen on {channel}\n", query.name));
+            continue;
+        }
         out.push_str(&format!("{} {}({})", query.name, query.kind.as_str(), params.join(", ")));
         if !columns.is_empty() {
             out.push_str(&format!(" -> {}", columns.join(", ")));
@@ -200,6 +300,7 @@ fn queries_json(analysed: &Analysed) -> serde_json::Value {
                 }).collect::<Vec<_>>(),
                 "columns": analysis.columns.iter().map(|c| typed(c.name.clone(), &c.ty, c.nullable)).collect::<Vec<_>>(),
                 "one_row": analysis.one_row,
+                "channel": query.channel,
                 // As generated code sends it: $1 for each @name, and no `!` or `?` on aliases.
                 "sql": query.sql,
             })
@@ -566,6 +667,7 @@ fn template(name: &str, kind: Kind) -> String {
         Kind::Many => "select id, name from users order by id limit @limit",
         Kind::Exec => "delete from users where id = @id",
         Kind::ExecRows => "update users set name = @name where id = @id",
+        Kind::Listen => "listen users",
     };
     format!(
         "-- name: {name} {}\n\

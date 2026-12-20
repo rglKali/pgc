@@ -175,6 +175,16 @@ impl Display for StatementKind {
             StatementKind::Grant(x) => x.fmt(f),
             StatementKind::Revoke(x) => x.fmt(f),
             StatementKind::AlterDefaultPrivileges(x) => x.fmt(f),
+            StatementKind::Notify(x) => {
+                write!(f, "NOTIFY {}", x.channel)?;
+                match &x.payload {
+                    Some(payload) => write!(f, ", {}", Literal::String(payload.clone())),
+                    None => Ok(()),
+                }
+            }
+            StatementKind::Listen(channel) => write!(f, "LISTEN {channel}"),
+            StatementKind::Unlisten(Some(channel)) => write!(f, "UNLISTEN {channel}"),
+            StatementKind::Unlisten(None) => f.write_str("UNLISTEN *"),
             StatementKind::Set(x) => write!(f, "SET {x}"),
             StatementKind::Do(x) => x.fmt(f),
             StatementKind::Begin => f.write_str("BEGIN"),

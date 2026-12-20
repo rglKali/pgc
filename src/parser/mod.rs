@@ -191,6 +191,24 @@ impl<'a> Parser<'a> {
                 Ok(StatementKind::Set(self.parse_reset()?))
             }
             K::Do => self.parse_do(),
+            K::Notify => {
+                self.bump();
+                let channel = self.parse_col_id()?;
+                let payload = if self.eat(T::Comma) { Some(self.parse_string()?) } else { None };
+                Ok(StatementKind::Notify(Notify { channel, payload }))
+            }
+            K::Listen => {
+                self.bump();
+                Ok(StatementKind::Listen(self.parse_col_id()?))
+            }
+            K::Unlisten => {
+                self.bump();
+                if self.eat("*") {
+                    Ok(StatementKind::Unlisten(None))
+                } else {
+                    Ok(StatementKind::Unlisten(Some(self.parse_col_id()?)))
+                }
+            }
             K::Begin | K::Commit | K::End | K::Rollback | K::Abort => {
                 self.bump();
                 let _ = self.eat(K::Work) || self.eat(K::Transaction);

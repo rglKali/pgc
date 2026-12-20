@@ -160,6 +160,7 @@ pub(crate) fn call(name: &str, args: &[Typed], star: bool) -> Option<Typed> {
         "current_setting" => nullable(text),
         "version" | "current_database" => not_null(text),
         "exists" => not_null(Type::builtin("bool")),
+        "pg_notify" => not_null(Type::builtin("void")),
         _ if star => None,
         _ => None,
     }
@@ -305,6 +306,16 @@ pub(crate) fn extension_call(name: &str, args: &[Typed]) -> Option<Typed> {
 
 /// The types of the arguments of an extension's function, for parameters
 /// passed to it: `crypt(@password, ...)` makes `@password` text.
+/// The parameter types of the built-in functions whose arguments are often
+/// parameters, which take their type from them.
+pub(crate) fn builtin_params(name: &str) -> Option<Vec<Type>> {
+    match name {
+        // The channel, and the payload.
+        "pg_notify" => Some(vec![Type::builtin("text"), Type::builtin("text")]),
+        _ => None,
+    }
+}
+
 pub(crate) fn extension_params(name: &str) -> Vec<Type> {
     let b = Type::builtin;
     let ext = |name: &str| Type::Extension(name.into());

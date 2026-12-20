@@ -45,7 +45,8 @@ src/
     privileges.rs                   grants and revokes, per object
     extensions.rs                   the extensions pgc knows, and their objects
     builtin_types.rs, expr.rs       PostgreSQL's types, and expressions compared as PostgreSQL stores them
-  query/                            type and nullability inference for queries; functions.rs, types.rs
+  query/                            type and nullability inference for queries; functions.rs, types.rs,
+                                    and the channels SQL notifies (notify.rs)
   format/                           pgc fmt: a token-based layout printer (doc.rs)
   lint/                             pgc lint: rules on the AST and the model (rules.rs)
   plpgsql/                          PL/pgSQL bodies: a parser, and a check with the query analyser
@@ -142,10 +143,10 @@ bodies checked, so that it holds only what PostgreSQL accepts.
 pgc is 0.x, while it is tried on real projects; the README's "Stability" says what that means.
 Keep to it:
 
-- A minor release (0.5) may change anything a user sees, with a changelog entry for each change
+- A minor release (0.6) may change anything a user sees, with a changelog entry for each change
   and what a project must do. Prefer fixing a design to keeping it: there is no 1.x to keep yet.
-- A patch (0.4.1) only fixes bugs, and changes none of what pgc writes: generated code, `fmt`
-  output, the SQL `schema gen` writes and the skill's text. A project's pin (`pgc = "0.4"` in
+- A patch (0.5.1) only fixes bugs, and changes none of what pgc writes: generated code, `fmt`
+  output, the SQL `schema gen` writes and the skill's text. A project's pin (`pgc = "0.5"` in
   pgc.toml, `config::RELEASE`) runs with every patch of its release, and `pgc check` must still
   pass after one. A fix that changes what pgc writes waits for the next minor release.
 - A migration a database has run keeps its meaning.
@@ -224,6 +225,15 @@ knows as its own by the first line; it removes its files that no query file make
 never touches others. A `:one` query that always returns a row (`count(*)`, `insert ... returning`)
 returns it without the "no row" case. A single column that may be NULL comes in a row type, so that
 "no row" and NULL differ.
+
+A `:listen` query (`listen channel`) makes a function that takes a connection of its own, never a
+pool: a listener on a pooled connection would hear nothing once it went back, or keep listening for
+whoever takes it next. Go takes a `*pgx.Conn`, and the caller waits with `WaitForNotification`;
+Python (`add_listener`) and TypeScript (the client's `notification` event) call a handler with each
+payload. Each returns `stop`. Payloads are text. pgc warns about a listened channel that nothing in
+the schema's functions or the queries notifies (`query::Notifications`), unless some `pg_notify`
+names its channel with an expression. `tests/codegen/main.go` and `main.py` use the generated
+code, so that the compiler and ty check it as the documentation says to use it; `main.ts` runs it.
 
 TypeScript is for node-postgres, and needs nothing but `pg` at runtime and no types from it: the
 `Queryable` interface in `pgc.ts` is what `Pool`, `Client` and `PoolClient` have in common. Each
