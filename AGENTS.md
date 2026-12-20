@@ -8,7 +8,10 @@ codegen for Go (pgx/v5), Python (asyncpg) and TypeScript (node-postgres), and a 
 
 - **The CLI is the product.** The parser, model and diff exist to serve the commands. Every command and
   option has `--help` that a person or an agent can act on without other docs; keep it that way, and
-  update the help when behaviour changes.
+  update the help when behaviour changes. `--help` is the reference: what a command does, its flags,
+  its rules. The README is the tour for people, and `pgc skill` (`src/cli/skill.md`) the way of
+  working for agents, which points to `--help` rather than repeating it. Update the skill when the
+  workflow changes; a test checks that every command and flag it names exists.
 - **Offline.** No command needs a database except `schema apply`, `status`, `down`, `drift` and `dev`.
   Never use a database to analyse queries, infer types or diff schemas: everything comes from parsing
   and the schema model. A live schema is read with `pg_dump`, and parsed like the files.
@@ -56,6 +59,7 @@ src/
     query/                          pgc query: query files (source.rs), names, and Go, Python and
                                     TypeScript codegen (go.rs, py.rs, ts.rs)
     tidy.rs                         pgc fmt and pgc lint
+    skill.rs, skill.md              pgc skill: how to work with pgc, for agents
 tests/                              integration tests, one file per area
   pg.rs, pg/                        migrations checked on a real PostgreSQL: schema pairs, the
                                     regression schema, and the differences known
@@ -123,11 +127,11 @@ bodies checked, so that it holds only what PostgreSQL accepts.
 
 ## Stability
 
-From 1.0, the README's "Stability" and `pgc --help` promise what 1.x keeps. Keep to it:
+From 1.0, the README's "Stability" promises what 1.x keeps. Keep to it:
 
-- Generated code, `fmt` output and the SQL `schema gen` writes change only in a minor release, never
-  in a patch: a project's pin (`pgc = "1.1"` in pgc.toml, `config::RELEASE`) runs with every patch
-  of its release, and `pgc check` must still pass after one.
+- Generated code, `fmt` output, the SQL `schema gen` writes and the skill's text change only in a
+  minor release, never in a patch: a project's pin (`pgc = "1.2"` in pgc.toml, `config::RELEASE`)
+  runs with every patch of its release, and `pgc check` must still pass after one.
 - JSON output only gains fields.
 - Commands, flags, `PGC_*` variables, `pgc.toml` keys and exit codes stay until 2.0: what goes is
   deprecated with a warning first.

@@ -1668,6 +1668,7 @@ pub fn init(config: &Config, reporter: &mut Reporter) -> Option<String> {
                  and `pgc schema apply` to run it.",
             config.schema.display()
         ));
+        reporter.info("for AI agents: `pgc skill --write` adds a skill that says how to work with pgc.");
     }
     Some(String::new())
 }
