@@ -263,3 +263,175 @@ fn plpgsql_fixture_is_valid_on_postgres() {
     let output = cluster.psql("postgres", &["-c", "set check_function_bodies = on", "-f", &fixture]);
     assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
 }
+
+/// Each query of tests/pg/queries and tests/codegen, prepared on PostgreSQL.
+/// A query that pgc accepts must prepare, with the types pgc gives its
+/// parameters and columns. One marked `-- postgres refuses` must be refused
+/// by both: PostgreSQL decides, as pgc means to.
+#[test]
+#[ignore = "needs PostgreSQL: PG_BIN=... cargo test --test pg -- --ignored"]
+fn queries_on_postgres() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let cluster = Cluster::start("pg-queries");
+    let work = TempDir::new("pg-queries-work");
+    let mut failures = Vec::new();
+    let mut count = 0;
+    for fixture in [root.join("tests/pg/queries"), root.join("tests/codegen")] {
+        cluster.fresh(&["q"]);
+        let schema = fixture.join("schema.sql");
+        let output = cluster.psql("q", &["-f", &schema.to_string_lossy(), "-c", TYPE_NAME]);
+        assert!(output.status.success(), "{}", String::from_utf8_lossy(&output.stderr));
+        let mut files = Vec::new();
+        query_files(&fixture, &mut files);
+        for file in files {
+            let text = std::fs::read_to_string(&file).unwrap();
+            for block in text.split("\n-- name: ").skip(1) {
+                let block = format!("-- name: {block}");
+                let name = block.split_whitespace().nth(2).unwrap_or("?").to_string();
+                let refuses = block.lines().any(|line| line.trim() == "-- postgres refuses");
+                count += 1;
+                if let Some(failure) = query_on_postgres(&cluster, &work.0, &schema, &block, refuses) {
+                    failures.push(format!("{name} ({}): {failure}", file.display()));
+                }
+            }
+        }
+    }
+    println!("{count} queries prepared on PostgreSQL");
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// `pgc_test.name(regtype)`: a type as pgc writes it, `int8`, `text[]` or
+/// `public.status`. Types of extensions go without their schema, as pgc has
+/// them.
+const TYPE_NAME: &str = "create schema pgc_test;
+create function pgc_test.plain(t oid) returns boolean language sql as $$
+    select exists (select from pg_depend where classid = 'pg_type'::regclass and objid = t and deptype = 'e')
+$$;
+create function pgc_test.name(t regtype) returns text language sql as $$
+    select case when e.oid is not null
+        then case when en.nspname = 'pg_catalog' or pgc_test.plain(e.oid) then e.typname
+            else en.nspname || '.' || e.typname end || '[]'
+        else case when n.nspname = 'pg_catalog' or pgc_test.plain(y.oid) then y.typname
+            else n.nspname || '.' || y.typname end
+    end
+    from pg_type as y
+    join pg_namespace as n on n.oid = y.typnamespace
+    left join pg_type as e on e.oid = y.typelem and y.typcategory = 'A'
+    left join pg_namespace as en on en.oid = e.typnamespace
+    where y.oid = t
+$$;";
+
+fn query_files(dir: &Path, files: &mut Vec<PathBuf>) {
+    let dir = if dir.join("queries").is_dir() && !dir.ends_with("queries") {
+        dir.join("queries")
+    } else {
+        dir.to_path_buf()
+    };
+    let mut entries: Vec<PathBuf> = std::fs::read_dir(&dir).unwrap().map(|e| e.unwrap().path()).collect();
+    entries.sort();
+    for path in entries {
+        if path.is_dir() {
+            query_files(&path, files);
+        } else if path.extension().is_some_and(|e| e == "sql")
+            && path.file_name() != Some("schema.sql".as_ref())
+        {
+            files.push(path);
+        }
+    }
+}
+
+/// What is wrong with one query, if anything.
+fn query_on_postgres(
+    cluster: &Cluster,
+    work: &Path,
+    schema: &Path,
+    block: &str,
+    refuses: bool,
+) -> Option<String> {
+    let project = work.join("project");
+    let _ = std::fs::remove_dir_all(&project);
+    std::fs::create_dir_all(project.join("db/queries")).unwrap();
+    std::fs::copy(schema, project.join("db/schema.sql")).unwrap();
+    std::fs::write(project.join("db/queries/q.sql"), block).unwrap();
+    let output = pgc(&project).args(["query", "check", "--format", "json"]).output().unwrap();
+    let json: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let accepted = json["ok"] == true;
+    let sql = match json["queries"][0]["sql"].as_str() {
+        Some(sql) => sql.to_string(),
+        None => numbered(block),
+    };
+    let types = |list: &serde_json::Value| -> String {
+        list.as_array()
+            .into_iter()
+            .flatten()
+            .map(|v| v["type"].as_str().unwrap_or("?"))
+            .collect::<Vec<_>>()
+            .join(",")
+    };
+    let prepared = cluster.psql(
+        "q",
+        &[
+            "-At",
+            "-c",
+            &format!("prepare p as {sql}"),
+            "-c",
+            "select array_to_string(array(select pgc_test.name(t) from unnest(parameter_types) with ordinality \
+             as u(t, i) order by i), ','), array_to_string(array(select pgc_test.name(t) from \
+             unnest(coalesce(result_types, '{}')) with ordinality as u(t, i) order by i), ',') \
+             from pg_prepared_statements where name = 'p'",
+        ],
+    );
+    let postgres_error = String::from_utf8_lossy(&prepared.stderr).lines().next().unwrap_or("").to_string();
+    let message = |json: &serde_json::Value| {
+        json["messages"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter(|m| m["level"] == "error")
+            .map(|m| m["message"].as_str().unwrap_or("").to_string())
+            .collect::<Vec<_>>()
+            .join("; ")
+    };
+    match (refuses, accepted, prepared.status.success()) {
+        (true, _, true) => Some("marked `postgres refuses`, but PostgreSQL prepares it".into()),
+        (true, true, false) => Some(format!("pgc accepts it, but PostgreSQL says: {postgres_error}")),
+        (true, false, false) => None,
+        (false, false, _) => Some(format!("pgc refuses it: {}", message(&json))),
+        (false, true, false) => Some(format!("pgc accepts it, but PostgreSQL says: {postgres_error}")),
+        (false, true, true) => {
+            let line = String::from_utf8_lossy(&prepared.stdout).trim().to_string();
+            let (params, columns) = line.split_once('|').unwrap_or((&line, ""));
+            let query = &json["queries"][0];
+            let (ours, our_columns) = (types(&query["params"]), types(&query["columns"]));
+            (params != ours || columns != our_columns).then(|| {
+                format!("PostgreSQL types ({params}) -> ({columns}), pgc ({ours}) -> ({our_columns})")
+            })
+        }
+    }
+}
+
+/// The query with `$1` for each `@name`, for a query pgc refused.
+fn numbered(block: &str) -> String {
+    let body: String =
+        block.lines().filter(|l| !l.trim_start().starts_with("--")).collect::<Vec<_>>().join("\n");
+    let mut names: Vec<String> = Vec::new();
+    let mut out = String::new();
+    let mut chars = body.trim().trim_end_matches(';').chars().peekable();
+    while let Some(c) = chars.next() {
+        if c == '@' && chars.peek().is_some_and(|c| c.is_ascii_alphabetic()) {
+            let mut name = String::new();
+            while let Some(&c) = chars.peek().filter(|c| c.is_ascii_alphanumeric() || **c == '_') {
+                name.push(c);
+                chars.next();
+            }
+            let number = names.iter().position(|n| *n == name).unwrap_or_else(|| {
+                names.push(name);
+                names.len() - 1
+            }) + 1;
+            out.push_str(&format!("${number}"));
+        } else {
+            out.push(c);
+        }
+    }
+    out
+}

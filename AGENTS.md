@@ -99,6 +99,11 @@ empty database.
 
 Add a pair when changing the diff. Run it before committing diff or model changes.
 
+`tests/pg.rs` also prepares each query of `tests/pg/queries` and `tests/codegen` on PostgreSQL. A
+query pgc accepts must prepare, with the types pgc gives its parameters and columns; one marked
+`-- postgres refuses` must be refused by both. Add the query of a bug in query analysis there, as
+PostgreSQL has it; run it before committing changes to `src/query/`.
+
 Codegen changes are checked with the tools of each language, which the tests in `tests/cli.rs` cannot
 stand in for:
 
@@ -128,21 +133,22 @@ bodies checked, so that it holds only what PostgreSQL accepts.
   what was wrong and what pgc does now, and under "Upgrading" what a project must do. A release
   turns "Unreleased" into its version and date.
 - A release: the version in `Cargo.toml` and the pins in the docs, "Unreleased" in the changelog
-  made the version, a commit, then a tag `vX.Y.Z` pushed. `.github/workflows/release.yml` runs the
-  checks, builds the binaries and publishes the release, with the changelog's section as notes; it
-  refuses a tag that is not the version in `Cargo.toml`.
+  made the version, and a commit. Until 1.0 that is all: no tags, no binaries. From 1.0, a tag
+  `vX.Y.Z` pushed runs `.github/workflows/release.yml`: the checks, the binaries, and the release,
+  with the changelog's section as notes. It refuses a tag that is not the version in `Cargo.toml`.
 
 ## Stability
 
-From 1.0, the README's "Stability" promises what 1.x keeps. Keep to it:
+pgc is 0.x, while it is tried on real projects; the README's "Stability" says what that means.
+Keep to it:
 
-- Generated code, `fmt` output, the SQL `schema gen` writes and the skill's text change only in a
-  minor release, never in a patch: a project's pin (`pgc = "1.3"` in pgc.toml, `config::RELEASE`)
-  runs with every patch of its release, and `pgc check` must still pass after one.
-- JSON output only gains fields.
-- Commands, flags, `PGC_*` variables, `pgc.toml` keys and exit codes stay until 2.0: what goes is
-  deprecated with a warning first.
-- Migration files, `-- pgc:review`, `-- noqa` and query annotations keep their meaning.
+- A minor release (0.5) may change anything a user sees, with a changelog entry for each change
+  and what a project must do. Prefer fixing a design to keeping it: there is no 1.x to keep yet.
+- A patch (0.4.1) only fixes bugs, and changes none of what pgc writes: generated code, `fmt`
+  output, the SQL `schema gen` writes and the skill's text. A project's pin (`pgc = "0.4"` in
+  pgc.toml, `config::RELEASE`) runs with every patch of its release, and `pgc check` must still
+  pass after one. A fix that changes what pgc writes waits for the next minor release.
+- A migration a database has run keeps its meaning.
 - pgc's own tables (`pgc.migrations`, `pgc.snapshots`) have a format, in `pgc.meta`
   (`migrations::FORMAT`). A change to them raises it, and upgrades a database on connect.
 

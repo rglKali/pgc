@@ -2,7 +2,9 @@
 # for each platform, then a GitHub release with the binaries, their SHA-256
 # sums, and the release's section of CHANGELOG.md as its notes.
 #
-#   git tag -a v1.3.0 -m "pgc 1.3.0" && git push origin v1.3.0
+# Until 1.0, pgc has no tags, so this does not run.
+#
+#   git tag -a v1.0.0 -m "pgc 1.0.0" && git push origin v1.0.0
 
 name: release
 

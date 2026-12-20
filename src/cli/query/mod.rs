@@ -190,6 +190,8 @@ fn queries_json(analysed: &Analysed) -> serde_json::Value {
                 }).collect::<Vec<_>>(),
                 "columns": analysis.columns.iter().map(|c| typed(c.name.clone(), &c.ty, c.nullable)).collect::<Vec<_>>(),
                 "one_row": analysis.one_row,
+                // As generated code sends it: $1 for each @name, and no `!` or `?` on aliases.
+                "sql": query.sql,
             })
         })
         .collect()

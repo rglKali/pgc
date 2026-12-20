@@ -49,10 +49,10 @@ takes only the flags it uses: --db only on those that connect.
 Output, such as SQL, goes to standard output; errors, warnings and progress to
 standard error. The exit status is 0 on success and 1 on any error. `pgc check`,
 `query check`, `lint`, `fmt` and `schema diff`, `gen`, `check`, `status` and
-`drift` take --format json: one JSON object, whose fields 1.x only adds to.
+`drift` take --format json: one JSON object.
 
 `pgc init` sets up a project. `pgc skill` tells AI agents how to work with
-pgc. The README has a tour, and what 1.x promises to keep.";
+pgc. The README has a tour, and what may change from one release to the next.";
 
 const SCHEMA_LONG_ABOUT: &str = "\
 Manage the schema declaratively.
@@ -219,8 +219,7 @@ impl QueriesSetting {
 #[derive(Args)]
 struct Output {
     /// text for people, or json for programs: one object with `ok`, the
-    /// result and every message, with its file, line and column. In 1.x its
-    /// fields are only added to, never renamed or removed.
+    /// result and every message, with its file, line and column.
     #[arg(long, value_enum, default_value = "text", value_name = "FORMAT")]
     format: Format,
 }
@@ -239,7 +238,7 @@ Set up a project in the current directory: a commented pgc.toml, an empty
 db/schema.sql, and the db/migrations/ and db/queries/ directories, or the
 paths the settings name instead. Existing files are kept.
 
-pgc.toml pins this release of pgc (`pgc = \"1.3\"`): other releases refuse to
+pgc.toml pins this release of pgc (`pgc = \"0.4\"`): other releases refuse to
 run in the project, so that everyone generates the same code. To upgrade,
 change the pin, regenerate the code, and commit both together.")]
     Init {

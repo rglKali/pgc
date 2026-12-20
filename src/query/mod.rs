@@ -355,10 +355,28 @@ struct Analyzer<'a> {
     name_errors: std::cell::RefCell<Vec<Error>>,
     /// The ends of the aliases that end in `!` or `?`.
     marked_aliases: Vec<usize>,
+    /// Where each parameter got its type, by number.
+    typed_at: BTreeMap<u32, Span>,
 }
 
 fn error<T>(message: impl Into<String>, span: Span) -> R<T> {
     Err(Error { message: message.into(), span })
+}
+
+/// Whether PostgreSQL takes a value of one type where the other is wanted,
+/// without a cast. Only what it never converts by itself is false: enums,
+/// to and from anything else, and text to a type that is not text. Other
+/// pairs, such as int4 for int8, are left to PostgreSQL's own casts.
+fn converts(from: &Type, to: &Type) -> bool {
+    if from == to {
+        return true;
+    }
+    let is_enum = |t: &Type| matches!(t, Type::Enum { .. });
+    match (from, to) {
+        (Type::Array(a), Type::Array(b)) => converts(a, b),
+        _ if is_enum(from) || is_enum(to) => false,
+        _ => !(from.is_text() && !to.is_text() && !to.is_unknown()),
+    }
 }
 
 fn bool_type() -> Type {
@@ -401,6 +419,7 @@ impl<'a> Analyzer<'a> {
             variables: None,
             name_errors: Default::default(),
             marked_aliases: Vec::new(),
+            typed_at: BTreeMap::new(),
         }
     }
 
@@ -510,6 +529,22 @@ impl<'a> Analyzer<'a> {
             SetExpr::Values(rows) => {
                 let mut columns: Vec<Column> = Vec::new();
                 for row in rows {
+                    // A parameter given as it is gets its column's type after
+                    // the row's other values, as in PostgreSQL.
+                    let order =
+                        row.iter().enumerate().filter(|(_, v)| !matches!(v.kind, ExprKind::Param(_))).chain(
+                            row.iter().enumerate().filter(|(_, v)| matches!(v.kind, ExprKind::Param(_))),
+                        );
+                    let mut typed_row: Vec<Option<Typed>> = vec![None; row.len()];
+                    for (i, value) in order {
+                        if matches!(value.kind, ExprKind::Default) {
+                            continue;
+                        }
+                        let hint = hints.get(i).cloned().or_else(|| {
+                            columns.get(i).filter(|c| !c.ty.is_unknown()).map(|c| Hint::of(c.ty.clone()))
+                        });
+                        typed_row[i] = Some(self.expr(value, hint.as_ref())?);
+                    }
                     for (i, value) in row.iter().enumerate() {
                         let hint = hints.get(i).cloned().or_else(|| {
                             columns.get(i).filter(|c| !c.ty.is_unknown()).map(|c| Hint::of(c.ty.clone()))
@@ -525,7 +560,7 @@ impl<'a> Analyzer<'a> {
                             }
                             continue;
                         }
-                        let typed = self.expr(value, hint.as_ref())?;
+                        let typed = typed_row[i].take().expect("typed above");
                         match columns.get_mut(i) {
                             Some(column) => {
                                 column.nullable |= typed.nullable;
@@ -577,10 +612,12 @@ impl<'a> Analyzer<'a> {
         for item in &select.from {
             self.add_from(item)?;
         }
+        // In PostgreSQL's order, which decides the type of a parameter: the
+        // first use that gives it one.
+        let columns = self.select_items(&select.items, hints)?;
         if let Some(filter) = &select.filter {
             self.expr(filter, Some(&Hint::of(bool_type())))?;
         }
-        let columns = self.select_items(&select.items, hints)?;
         self.outputs.push(columns.clone());
         let result = (|| {
             if let Some(group_by) = &select.group_by {
@@ -818,12 +855,17 @@ impl<'a> Analyzer<'a> {
     }
 
     fn assignments(&mut self, target: &Relation, assignments: &[Assignment]) -> R<()> {
+        // A parameter assigned as it is gets the column's type last, after
+        // every other value, as in PostgreSQL.
+        let mut bare = Vec::new();
         for assignment in assignments {
             match assignment {
                 Assignment::Single { target: column, value } => {
                     let hint = Self::column_hint(target, &column.column.name, column.column.span)?;
                     let hint = if column.path.is_empty() { hint } else { Hint { ty: Type::Unknown, ..hint } };
-                    if !matches!(value.kind, ExprKind::Default) {
+                    if matches!(value.kind, ExprKind::Param(_)) {
+                        bare.push((value, hint));
+                    } else if !matches!(value.kind, ExprKind::Default) {
                         self.expr(value, Some(&hint))?;
                     }
                 }
@@ -834,9 +876,11 @@ impl<'a> Analyzer<'a> {
                     }
                     match &value.kind {
                         ExprKind::Row { items, .. } => {
-                            for (item, hint) in items.iter().zip(&hints) {
-                                if !matches!(item.kind, ExprKind::Default) {
-                                    self.expr(item, Some(hint))?;
+                            for (item, hint) in items.iter().zip(hints) {
+                                if matches!(item.kind, ExprKind::Param(_)) {
+                                    bare.push((item, hint));
+                                } else if !matches!(item.kind, ExprKind::Default) {
+                                    self.expr(item, Some(&hint))?;
                                 }
                             }
                         }
@@ -850,6 +894,9 @@ impl<'a> Analyzer<'a> {
                 }
             }
         }
+        for (value, hint) in bare {
+            self.expr(value, Some(&hint))?;
+        }
         Ok(())
     }
 
@@ -861,11 +908,14 @@ impl<'a> Analyzer<'a> {
             for item in &update.from {
                 self.add_from(item)?;
             }
-            self.assignments(&target, &update.assignments)?;
+            // PostgreSQL reads WHERE and RETURNING before SET, which decides
+            // the type of a parameter that more than one of them uses.
             if let Some(filter) = &update.filter {
                 self.expr(filter, Some(&Hint::of(bool_type())))?;
             }
-            self.returning(&update.returning)
+            let returning = self.returning(&update.returning)?;
+            self.assignments(&target, &update.assignments)?;
+            Ok(returning)
         })();
         self.scopes.pop();
         if with {
@@ -1277,7 +1327,7 @@ impl<'a> Analyzer<'a> {
         }
     }
 
-    fn param(&mut self, number: u32, span: Span, hint: Option<&Hint>) -> Typed {
+    fn param(&mut self, number: u32, span: Span, hint: Option<&Hint>) -> R<Typed> {
         self.param_spans.entry(number).or_insert(span);
         let index = number as usize - 1;
         if self.params.len() <= index {
@@ -1289,6 +1339,19 @@ impl<'a> Analyzer<'a> {
         if let Some(hint) = hint {
             if param.ty.is_unknown() && !hint.ty.is_unknown() {
                 param.ty = hint.ty.clone();
+                self.typed_at.insert(number, span);
+            } else if !hint.ty.is_unknown() && !converts(&param.ty, &hint.ty) {
+                // PostgreSQL types a parameter at its first use, and then
+                // needs a cast where another type is wanted.
+                let first = self.typed_at.get(&number).copied().unwrap_or(span);
+                return error(
+                    format!(
+                        "${number} is {} from its first use, here, but {} where it is used later, and \
+                         PostgreSQL does not convert one to the other: cast it here, as ${number}::{}",
+                        param.ty, hint.ty, hint.ty
+                    ),
+                    first,
+                );
             }
             if param.name.is_none() {
                 param.name = hint.name.clone();
@@ -1296,7 +1359,7 @@ impl<'a> Analyzer<'a> {
             param.nullable |= hint.nullable;
         }
         param.nullable |= pending_null;
-        Typed { ty: param.ty.clone(), nullable: param.nullable }
+        Ok(Typed { ty: param.ty.clone(), nullable: param.nullable })
     }
 
     /// Notes that a parameter is compared with `NULL`, or otherwise used
@@ -1308,6 +1371,18 @@ impl<'a> Analyzer<'a> {
                 param.nullable = true;
             }
         }
+    }
+
+    /// Untyped operands that PostgreSQL takes as text, as in `@a between
+    /// 'a' and 'z'`. Returns the first.
+    fn untyped_as_text(&mut self, exprs: &[&Expr]) -> R<Typed> {
+        let mut first = None;
+        for expr in exprs {
+            let hint = Hint { ty: Type::builtin("text"), name: column_name(expr), nullable: false };
+            let typed = self.expr(expr, Some(&hint))?;
+            first.get_or_insert(typed);
+        }
+        Ok(first.expect("at least one operand"))
     }
 
     /// Two operands whose types should match, each typed by the other if it
@@ -1343,7 +1418,7 @@ impl<'a> Analyzer<'a> {
                 Literal::String(_) => typed(hint.map_or(Type::Unknown, |h| h.ty.clone()), false),
                 Literal::Bit(_) | Literal::Hex(_) => typed(Type::builtin("bit"), false),
             },
-            ExprKind::Param(number) => Ok(self.param(*number, span, hint)),
+            ExprKind::Param(number) => self.param(*number, span, hint),
             ExprKind::Column(name) => self.column(name, span),
             ExprKind::Wildcard(_) => error("* is only allowed in a select list", span),
             ExprKind::Indirection { base, path } => {
@@ -1420,7 +1495,10 @@ impl<'a> Analyzer<'a> {
                 // `@a + @b` is what the context expects.
                 if a.ty.is_unknown() && b.ty.is_unknown() {
                     let expected = match symbol {
-                        "||" => Some(Type::builtin("text")),
+                        // A comparison of two untyped values, as `@status = 'done'`,
+                        // is of text in PostgreSQL, whatever the parameter is later.
+                        "||" | "=" | "<>" | "!=" | "<" | ">" | "<=" | ">=" | "~~" | "!~~" | "~~*"
+                        | "!~~*" | "~" | "!~" | "~*" | "!~*" => Some(Type::builtin("text")),
                         "+" | "-" | "*" | "/" | "%" => hint.map(|h| h.ty.clone()).filter(|t| !t.is_unknown()),
                         _ => None,
                     };
@@ -1489,11 +1567,17 @@ impl<'a> Analyzer<'a> {
             ExprKind::IsDistinctFrom { left, right, .. } => {
                 self.null_allowed(left);
                 self.null_allowed(right);
-                self.pair(left, right, Type::clone)?;
+                let (a, b) = self.pair(left, right, Type::clone)?;
+                if a.ty.is_unknown() && b.ty.is_unknown() {
+                    self.untyped_as_text(&[left, right])?;
+                }
                 boolean(false)
             }
             ExprKind::Between { expr: inner, low, high, .. } => {
-                let (a, b) = self.pair(inner, low, Type::clone)?;
+                let (mut a, b) = self.pair(inner, low, Type::clone)?;
+                if a.ty.is_unknown() && b.ty.is_unknown() {
+                    a = self.untyped_as_text(&[inner, low])?;
+                }
                 let hint = Hint { ty: a.ty.clone(), name: column_name(inner), nullable: false };
                 let c = self.expr(high, Some(&hint))?;
                 boolean(a.nullable || b.nullable || c.nullable)
@@ -1591,8 +1675,11 @@ impl<'a> Analyzer<'a> {
                 }
                 typed(result.ty, nullable)
             }
-            ExprKind::NullIf(a, b) => {
-                let (a, _) = self.pair(a, b, Type::clone)?;
+            ExprKind::NullIf(left, right) => {
+                let (mut a, b) = self.pair(left, right, Type::clone)?;
+                if a.ty.is_unknown() && b.ty.is_unknown() {
+                    a = self.untyped_as_text(&[left, right])?;
+                }
                 typed(a.ty, true)
             }
             ExprKind::Greatest(items) | ExprKind::Least(items) => {

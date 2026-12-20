@@ -711,11 +711,11 @@ fn the_project_pins_a_release_of_pgc() {
     assert!(output.status.success(), "{}", text(&output.stderr));
     // Another release refuses to run, and says what to do.
     let pinned = |pin: &str| toml.replace(&format!("pgc = \"{release}\""), &format!("pgc = \"{pin}\""));
-    std::fs::write(dir.join("pgc.toml"), pinned("0.9")).unwrap();
+    std::fs::write(dir.join("pgc.toml"), pinned("0.1")).unwrap();
     let output = pgc_in(&dir, &["query", "py"]);
     assert!(!output.status.success());
     let stderr = text(&output.stderr);
-    assert!(stderr.contains("pins pgc 0.9, and this is pgc"), "{stderr}");
+    assert!(stderr.contains("pins pgc 0.1, and this is pgc"), "{stderr}");
     assert!(stderr.contains(&format!("set pgc = \"{release}\" in it")), "{stderr}");
     std::fs::write(dir.join("pgc.toml"), pinned("99.0")).unwrap();
     let stderr = text(&pgc_in(&dir, &["fmt", "--check"]).stderr);
@@ -844,4 +844,28 @@ fn nullability_marks_are_not_sent() {
         assert!(code.contains(r#"max(name) as "top" from"#), "{code}");
     }
     std::fs::remove_dir_all(dir).unwrap();
+}
+
+/// tests/pg/queries, without PostgreSQL: pgc refuses exactly the queries
+/// marked `-- postgres refuses`. tests/pg.rs checks the marks, and the
+/// types, on PostgreSQL.
+#[test]
+fn parameters_are_typed_as_postgres_types_them() {
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/pg/queries");
+    let schema = std::fs::read_to_string(root.join("schema.sql")).unwrap();
+    let queries = std::fs::read_to_string(root.join("queries.sql")).unwrap();
+    let mut wrong = Vec::new();
+    for block in queries.split("\n-- name: ").skip(1) {
+        let block = format!("-- name: {block}");
+        let name = block.split_whitespace().nth(2).unwrap().to_string();
+        let refuses = block.lines().any(|line| line.trim() == "-- postgres refuses");
+        let dir =
+            project(&format!("typed-{name}"), &[("db/schema.sql", &schema), ("db/queries/q.sql", &block)]);
+        let output = pgc_in(&dir, &["query", "check"]);
+        if output.status.success() == refuses {
+            wrong.push(format!("{name}: {}", text(&output.stderr)));
+        }
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+    assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
