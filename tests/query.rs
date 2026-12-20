@@ -220,9 +220,8 @@ fn only_aliases_override_nullability() {
     assert_eq!(columns("SELECT id AS \"id?\" FROM users"), ["id int8?"]);
     // Where the marks are, to send the SQL without them.
     let sql = "WITH c AS (SELECT count(*) AS \"k!\" FROM users) SELECT k AS \"k?\", 1 AS one FROM c";
-    let marks: Vec<&str> = analysis(sql).marks.iter().map(|&end| &sql[end - 2..end]).collect();
-    assert_eq!(marks.len(), 2);
-    assert!(marks.iter().all(|m| *m == "!\"" || *m == "?\""), "{marks:?}");
+    let marks: Vec<&str> = analysis(sql).marks.iter().map(|span| &sql[span.start..span.end]).collect();
+    assert_eq!(marks, ["\"k!\"", "\"k?\""]);
 }
 
 #[test]

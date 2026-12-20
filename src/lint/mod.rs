@@ -20,7 +20,7 @@ use crate::ast::Span;
 use crate::error::ParseError;
 use crate::format::Case;
 
-pub use rules::RULES;
+pub use rules::{RULES, needs_quotes};
 
 /// A lint rule.
 #[derive(Debug)]

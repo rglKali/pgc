@@ -81,10 +81,10 @@ pub struct Analysis {
     /// `GROUP BY`, a `SELECT` without `FROM`, or an `INSERT` of one row
     /// that no conflict can skip.
     pub one_row: bool,
-    /// Where the `!` and `?` that end aliases are, as offsets in the
-    /// statement's text. They are for pgc: the SQL sent goes without them,
-    /// so that PostgreSQL names the columns as pgc does.
-    pub marks: Vec<usize>,
+    /// The aliases that end in `!` or `?`, such as `"total!"`, where they
+    /// are in the statement's text. The marks are for pgc: the SQL sent goes
+    /// without them, so that PostgreSQL names the columns as pgc does.
+    pub marks: Vec<Span>,
 }
 
 /// Why a query could not be analysed, and where in it.
@@ -353,8 +353,8 @@ struct Analyzer<'a> {
     /// In PL/pgSQL, names that do not exist or are ambiguous: the analysis
     /// goes on, to find them all.
     name_errors: std::cell::RefCell<Vec<Error>>,
-    /// The ends of the aliases that end in `!` or `?`.
-    marked_aliases: Vec<usize>,
+    /// The aliases that end in `!` or `?`.
+    marked_aliases: Vec<Span>,
     /// Where each parameter got its type, by number.
     typed_at: BTreeMap<u32, Span>,
 }
@@ -729,7 +729,7 @@ impl<'a> Analyzer<'a> {
                     if let Some(alias) = &item.alias
                         && (alias.name.ends_with('!') || alias.name.ends_with('?'))
                     {
-                        self.marked_aliases.push(alias.span.end);
+                        self.marked_aliases.push(alias.span);
                     }
                     let (name, nullable) = match &item.alias {
                         Some(alias) => match (alias.name.strip_suffix('!'), alias.name.strip_suffix('?')) {
@@ -1346,8 +1346,8 @@ impl<'a> Analyzer<'a> {
                 let first = self.typed_at.get(&number).copied().unwrap_or(span);
                 return error(
                     format!(
-                        "${number} is {} from its first use, here, but {} where it is used later, and \
-                         PostgreSQL does not convert one to the other: cast it here, as ${number}::{}",
+                        "PostgreSQL takes ${number} as {} here, and then cannot use it where the query \
+                         needs {}: cast it here, as ${number}::{}",
                         param.ty, hint.ty, hint.ty
                     ),
                     first,

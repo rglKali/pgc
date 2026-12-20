@@ -105,16 +105,26 @@ fn analyse(config: &Config, verbose: bool, reporter: &mut Reporter) -> Option<An
                     reporter.error_at(source, &message, query.name_span);
                     continue;
                 }
-                // `"total!"` is sent as `"total"`: the alias ends with its
-                // closing quote, as a `!` or `?` needs one.
+                // `"total!"` is sent as `total`, with quotes only if the
+                // name needs them: a `!` or `?` needs them, so they are there.
                 let mut sql = query.sql.clone();
                 let mut marks = analysis.marks.clone();
-                marks.sort_unstable();
+                marks.sort_unstable_by_key(|span| span.start);
                 marks.dedup();
-                for end in marks.iter().rev() {
-                    if sql[..*end].ends_with("!\"") || sql[..*end].ends_with("?\"") {
-                        sql.remove(end - 2);
-                    }
+                for span in marks.iter().rev() {
+                    let alias = &sql[span.start..span.end];
+                    let Some(name) = alias
+                        .strip_prefix('"')
+                        .and_then(|a| a.strip_suffix("!\"").or_else(|| a.strip_suffix("?\"")))
+                    else {
+                        continue;
+                    };
+                    let unmarked = if name.contains('"') || pgc::lint::needs_quotes(name) {
+                        format!("\"{name}\"")
+                    } else {
+                        name.to_string()
+                    };
+                    sql.replace_range(span.start..span.end, &unmarked);
                 }
                 unmarked.push((index, sql));
                 analyses.push(analysis)

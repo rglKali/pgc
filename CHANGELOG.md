@@ -52,7 +52,8 @@ releases were withdrawn; what they had is here.
 - **`!` and `?` at the end of an alias are no longer sent to PostgreSQL.** `as "total!"` named the
   column `total!`. Code read columns by position, so it worked, except where the marked column was
   named again: an alias marked in a CTE or a subquery made SQL that PostgreSQL refuses
-  (`column "total" does not exist`). Generated code now sends `as "total"`.
+  (`column "total" does not exist`). Generated code now sends `as total`, with quotes only where
+  the name needs them, as the `needless-quotes` rule has it.
 - **`foreign-key-index` no longer counts a partial index.** The check PostgreSQL runs on each delete
   from the referenced table can use a partial index only when its condition is that the foreign
   key's columns are not null. With any other condition, the delete scans the whole referencing

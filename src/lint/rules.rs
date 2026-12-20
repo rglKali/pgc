@@ -328,8 +328,7 @@ impl<'a> Linter<'a> {
         for i in 0..self.tokens.len() {
             let TokenKind::Ident(name) = &self.tokens[i].kind else { continue };
             let raw = self.raw(i);
-            let reserved = Keyword::lookup(name).is_some_and(|k| k.category() != Category::Unreserved);
-            if !raw.starts_with('"') || !plain_name(name) || reserved {
+            if !raw.starts_with('"') || needs_quotes(name) {
                 continue;
             }
             let span = self.tokens[i].span;
@@ -631,6 +630,13 @@ fn type_name(data_type: &crate::ast::DataType) -> String {
 }
 
 /// A name that needs no quotes: lower case letters, digits, `_` and `$`.
+/// Whether a name must be quoted to mean itself: one with other characters
+/// than lower case letters, digits and `_`, or a keyword that is reserved
+/// somewhere.
+pub fn needs_quotes(name: &str) -> bool {
+    !plain_name(name) || Keyword::lookup(name).is_some_and(|k| k.category() != Category::Unreserved)
+}
+
 fn plain_name(name: &str) -> bool {
     name.starts_with(|c: char| c.is_ascii_lowercase() || c == '_')
         && name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_' || c == '$')
