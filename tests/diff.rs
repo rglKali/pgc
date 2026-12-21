@@ -163,6 +163,22 @@ fn functions_triggers_policies() {
     );
 }
 
+/// A table's triggers and policies go with it, and keep the functions they
+/// use until then, even functions made after the table.
+#[test]
+fn tables_go_before_the_functions_of_their_triggers_and_policies() {
+    let sql = "create schema mail;
+         create table mail.jobs (id int, owner text);
+         create function mail.notify() returns trigger language plpgsql as 'begin return new; end';
+         create function public.mine(o text) returns boolean language sql as 'select o = current_user';
+         create trigger jobs_notify after insert on mail.jobs for each row execute function mail.notify();
+         create policy jobs_mine on mail.jobs using (mine(owner));";
+    let down = migrate(sql, "").to_sql();
+    let at = |s: &str| down.find(s).unwrap_or_else(|| panic!("no {s} in:\n{down}"));
+    assert!(at("DROP TABLE mail.jobs") < at("DROP FUNCTION mail.notify"), "{down}");
+    assert!(at("DROP TABLE mail.jobs") < at("DROP FUNCTION public.mine"), "{down}");
+}
+
 #[test]
 fn partitions_and_sequences() {
     migrate(

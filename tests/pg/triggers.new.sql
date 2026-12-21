@@ -55,3 +55,17 @@ create constraint trigger accounts_balance after insert or update on accounts
 create trigger account_names_update instead of update on account_names
     for each row execute function rename_account();
 alter table accounts disable trigger accounts_audit;
+
+-- Functions made after the table that their trigger and policy use: the
+-- table goes first when they are all dropped.
+create table jobs (id bigint primary key, owner text not null);
+create function notify_job() returns trigger language plpgsql as $$
+begin
+    perform pg_notify('jobs', new.id::text);
+    return new;
+end
+$$;
+create trigger jobs_notify after insert on jobs for each row execute function notify_job();
+create function is_owner(owner text) returns boolean language sql stable as $$ select $1 = current_user $$;
+alter table jobs enable row level security;
+create policy jobs_owner on jobs using (is_owner(owner));

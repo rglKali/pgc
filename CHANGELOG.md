@@ -4,6 +4,16 @@ What changed in each release of pgc, starting from 0.4.0. pgc is 0.x, as the REA
 says: a minor release may change anything, and says here what a project must do to upgrade; a patch
 only fixes bugs, and changes none of what pgc writes.
 
+## Unreleased
+
+### Fixed
+
+- **`schema gen` dropped a function before the table whose trigger or policy uses it**, when the
+  function was made after the table, so the migration (most often a `.down.sql`) failed with
+  "cannot drop function ... because other objects depend on it". The table now goes first, and
+  its triggers and policies with it. Migrations already written keep their order: move the `drop
+  table` above the `drop function` by hand.
+
 ## 0.5.0: 2026-12-20
 
 ### Added
