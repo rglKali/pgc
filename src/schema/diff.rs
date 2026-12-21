@@ -14,12 +14,12 @@ use super::render::{
     Item, ObjectId, Renderer, alter_table, column_def, display_type, identity_options, routine_ref,
 };
 use super::*;
-use crate::ast::ExprKind;
 use crate::ast::{
     AlterColumnAction, AlterDomain, AlterDomainAction, AlterSequence, AlterTableAction, AlterType,
     AlterTypeAction, ColumnConstraint, ColumnConstraintKind, Comment, Drop, EnumPosition, ObjectKind,
     ObjectRef, RowLevelSecurity, SequenceOption, Statement, StatementKind, TableConstraint, TriggerSelector,
 };
+use crate::ast::{ExprKind, FunctionReturns};
 
 /// The changes from one catalog to another.
 #[derive(Debug, Clone, PartialEq)]
@@ -158,9 +158,27 @@ struct Differ<'a> {
     drops: [Vec<Item>; PHASES],
     warnings: Vec<String>,
     select: Selection,
-    /// Whole objects to drop, with their creation order, and 1 for a table
-    /// that goes before the functions its triggers and policies use.
-    dropped: Vec<((u64, u8), ObjectRef)>,
+    /// Whole objects to drop, with their creation order.
+    dropped: Vec<(u64, ObjectRef)>,
+}
+
+/// A name that an object uses, as written, with the search path that finds
+/// it, and whether it names a function or a type.
+struct Use {
+    name: ObjectName,
+    path: Vec<String>,
+    routine: bool,
+}
+
+impl Use {
+    /// Whether this is `target`, a qualified name.
+    fn refers(&self, target: &ObjectName) -> bool {
+        self.name.name() == target.name()
+            && match self.name.schema() {
+                Some(schema) => target.schema() == Some(schema),
+                None => target.schema().is_some_and(|s| self.path.iter().any(|p| p == s)),
+            }
+    }
 }
 
 fn drop_statement(object: ObjectRef) -> StatementKind {
@@ -292,9 +310,8 @@ impl Differ<'_> {
         }
         self.drop_foreign_keys();
         self.views();
-        let mut dropped = std::mem::take(&mut self.dropped);
-        dropped.sort_by_key(|(key, _)| std::cmp::Reverse(*key));
-        for (_, object) in dropped {
+        let dropped = std::mem::take(&mut self.dropped);
+        for object in self.drop_order(dropped) {
             self.drop(Phase::Objects, object);
         }
         let names: BTreeSet<&String> = old.schemas.keys().chain(new.schemas.keys()).collect();
@@ -473,7 +490,7 @@ impl Differ<'_> {
                 } else {
                     ObjectKind::Type
                 };
-                self.dropped.push(((user_type.order.0, 0), named(kind, &user_type.name)));
+                self.dropped.push((user_type.order.0, named(kind, &user_type.name)));
             }
         }
     }
@@ -500,13 +517,13 @@ impl Differ<'_> {
                 function.comment = None;
                 self.r.function(&function, true);
             } else {
-                self.dropped.push(((old.order.0, 0), routine_ref(old)));
+                self.dropped.push((old.order.0, routine_ref(old)));
                 self.select.functions.insert((after.name.clone(), signature.clone()));
             }
         }
         for (signature, function) in &before.functions {
             if !after.functions.contains_key(signature) {
-                self.dropped.push(((function.order.0, 0), routine_ref(function)));
+                self.dropped.push((function.order.0, routine_ref(function)));
             }
         }
     }
@@ -550,7 +567,7 @@ impl Differ<'_> {
                 self.new.table(&table.schema, &table.name).and_then(|t| t.column(column)).is_none()
             });
             if !after.sequences.contains_key(name) && !owner_dropped {
-                self.dropped.push(((sequence.order.0, 0), named(ObjectKind::Sequence, &sequence.name)));
+                self.dropped.push((sequence.order.0, named(ObjectKind::Sequence, &sequence.name)));
             }
         }
     }
@@ -576,53 +593,117 @@ impl Differ<'_> {
                 .as_ref()
                 .is_some_and(|(parent, _)| self.new.table(&parent.schema, &parent.name).is_none());
             if !parent_dropped {
-                // Its triggers and policies go with it, and need their
-                // functions until then, which may have been made after it.
-                let key = match self.functions_used(table) {
-                    Some(order) if order >= table.order.0 => (order, 1),
-                    _ => (table.order.0, 0),
-                };
-                self.dropped.push((key, named(ObjectKind::Table, &table.name)));
+                self.dropped.push((table.order.0, named(ObjectKind::Table, &table.name)));
                 self.warn(format!("drops table {} and its data", table.name));
             }
         }
     }
 
-    /// The creation order of the newest function of the old schema that the
-    /// triggers and policies of `table` call.
-    fn functions_used(&self, table: &Table) -> Option<u64> {
-        struct Calls(Vec<(Option<String>, String)>);
-        impl crate::ast::visit::Visitor for Calls {
-            fn expr(&mut self, expr: &crate::ast::Expr) {
-                if let ExprKind::Function(call) = &expr.kind {
-                    self.0.push((call.name.schema().map(str::to_string), call.name.name().to_string()));
+    /// Whole objects in the order to drop them: newest first, as each only
+    /// uses objects made before it, except where the model knows better. A
+    /// table's triggers and policies go with it, and need the functions they
+    /// call until then, which may have been made after it; and a function
+    /// that takes or returns a table's row, or a type, goes before it.
+    fn drop_order(&self, mut dropped: Vec<(u64, ObjectRef)>) -> Vec<ObjectRef> {
+        dropped.sort_by_key(|(order, _)| std::cmp::Reverse(*order));
+        let objects: Vec<ObjectRef> = dropped.into_iter().map(|(_, object)| object).collect();
+        // For each object, the names it uses that must still be there when
+        // it goes, with the search path to find them, and whether they are
+        // functions.
+        let uses: Vec<Vec<Use>> = objects.iter().map(|o| self.drop_uses(o)).collect();
+        let mut after: Vec<Vec<usize>> = vec![vec![]; objects.len()];
+        let mut waits = vec![0; objects.len()];
+        for (i, used) in uses.iter().enumerate() {
+            for (j, object) in objects.iter().enumerate() {
+                let found = match object {
+                    ObjectRef::Routine { signature, .. } => {
+                        used.iter().any(|u| u.routine && u.refers(&signature.name))
+                    }
+                    ObjectRef::Named { name: target, .. } => {
+                        used.iter().any(|u| !u.routine && u.refers(target))
+                    }
+                    _ => false,
+                };
+                if found && i != j {
+                    after[i].push(j);
+                    waits[j] += 1;
                 }
             }
         }
-        let mut names: Vec<(Option<String>, String, &[String])> = vec![];
-        for trigger in table.triggers.values() {
-            let function = &trigger.definition.function;
-            let schema = function.schema().map(str::to_string);
-            names.push((schema, function.name().to_string(), &trigger.search_path));
-        }
-        for policy in table.policies.values() {
-            let mut calls = Calls(vec![]);
-            let exprs = [&policy.definition.using, &policy.definition.with_check];
-            for expr in exprs.into_iter().flatten() {
-                crate::ast::visit::walk_expr(&mut calls, expr);
+        // The first object that waits for nothing, in the order above; in a
+        // cycle, which PostgreSQL would refuse to make, the first left.
+        let mut done = vec![false; objects.len()];
+        let mut order = vec![];
+        while order.len() < objects.len() {
+            let next = (0..objects.len())
+                .find(|&i| !done[i] && waits[i] == 0)
+                .or_else(|| (0..objects.len()).find(|&i| !done[i]))
+                .expect("an object is left");
+            done[next] = true;
+            for &j in &after[next] {
+                waits[j] -= 1;
             }
-            names.extend(calls.0.into_iter().map(|(schema, name)| (schema, name, &policy.search_path[..])));
+            order.push(objects[next].clone());
         }
-        let functions = self.old.schemas.values().flat_map(|s| s.functions.values());
-        functions
-            .filter(|f| {
-                names.iter().any(|(schema, name, path)| {
-                    f.name.name == *name
-                        && schema.as_ref().map_or(path.contains(&f.name.schema), |s| *s == f.name.schema)
-                })
-            })
-            .map(|f| f.order.0)
-            .max()
+        order
+    }
+
+    /// What `object`, about to be dropped, needs until then: see `drop_order`.
+    fn drop_uses(&self, object: &ObjectRef) -> Vec<Use> {
+        struct Calls(Vec<ObjectName>);
+        impl crate::ast::visit::Visitor for Calls {
+            fn expr(&mut self, expr: &crate::ast::Expr) {
+                if let ExprKind::Function(call) = &expr.kind {
+                    self.0.push(call.name.clone());
+                }
+            }
+        }
+        let mut uses = vec![];
+        match object {
+            ObjectRef::Named { kind: ObjectKind::Table, name } => {
+                let Some(table) = self.old.table(name.schema().unwrap_or("public"), name.name()) else {
+                    return uses;
+                };
+                for trigger in table.triggers.values() {
+                    let path = trigger.search_path.clone();
+                    uses.push(Use { name: trigger.definition.function.clone(), path, routine: true });
+                }
+                for policy in table.policies.values() {
+                    let mut calls = Calls(vec![]);
+                    let exprs = [&policy.definition.using, &policy.definition.with_check];
+                    for expr in exprs.into_iter().flatten() {
+                        crate::ast::visit::walk_expr(&mut calls, expr);
+                    }
+                    let path = &policy.search_path;
+                    uses.extend(calls.0.into_iter().map(|name| Use {
+                        name,
+                        path: path.clone(),
+                        routine: true,
+                    }));
+                }
+            }
+            ObjectRef::Routine { .. } => {
+                let functions = self.old.schemas.values().flat_map(|s| s.functions.values());
+                let Some(function) = functions.into_iter().find(|f| routine_ref(f) == *object) else {
+                    return uses;
+                };
+                let definition = &function.definition;
+                let mut types: Vec<&DataType> = definition.params.iter().map(|p| &p.data_type).collect();
+                match &definition.returns {
+                    Some(FunctionReturns::Type(data_type)) => types.push(data_type),
+                    Some(FunctionReturns::Table(columns)) => types.extend(columns.iter().map(|(_, t)| t)),
+                    None => {}
+                }
+                let path = &function.search_path;
+                uses.extend(types.into_iter().map(|t| Use {
+                    name: t.name.clone(),
+                    path: path.clone(),
+                    routine: false,
+                }));
+            }
+            _ => {}
+        }
+        uses
     }
 
     /// Foreign keys between dropped tables, which go first: they were
@@ -1190,7 +1271,7 @@ impl Differ<'_> {
                 // A dropped table or type can use the row type of a dropped
                 // view, so it goes with them, in creation order.
                 if gone && row_type_used(old, new, &view.name) {
-                    self.dropped.push(((view.order.0, 0), named(kind, &view.name)));
+                    self.dropped.push((view.order.0, named(kind, &view.name)));
                 } else {
                     self.drop(Phase::Views, named(kind, &view.name));
                 }

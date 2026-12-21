@@ -8,11 +8,13 @@ only fixes bugs, and changes none of what pgc writes.
 
 ### Fixed
 
-- **`schema gen` dropped a function before the table whose trigger or policy uses it**, when the
-  function was made after the table, so the migration (most often a `.down.sql`) failed with
-  "cannot drop function ... because other objects depend on it". The table now goes first, and
-  its triggers and policies with it. Migrations already written keep their order: move the `drop
-  table` above the `drop function` by hand.
+- **`schema gen` dropped tables and functions in an order PostgreSQL refuses**, so the migration
+  (most often a `.down.sql`) failed with "cannot drop ... because other objects depend on it":
+  a function before the table whose trigger or policy uses it, when the function was made after
+  the table, and in turn a table before a function that takes or returns its row. Drops now
+  follow what each object needs: the table goes before the functions of its triggers and
+  policies, and after the functions that use its row. Migrations already written keep their
+  order: move their drops by hand.
 
 ## 0.5.0: 2026-12-20
 
